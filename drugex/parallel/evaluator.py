@@ -30,7 +30,7 @@ class ParallelSupplierEvaluator(ParallelProcessor):
 
     def initSupplier(self, supplier_class, chunk):
         """
-        Initialize a `MolSupplier` instance on the given chung of data.
+        Initialize a `MolSupplier` instance on the given chunk of data.
         Args:
             supplier_class: `MolSupplier` to initialize.
             chunk: Data chunk.
