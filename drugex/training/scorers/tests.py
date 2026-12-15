@@ -42,8 +42,14 @@ from unittest import mock
 
 import numpy as np
 
+import rdkit
 from rdkit import Chem  # FIRST (before any CDPL import -> safe library load order)
 from rdkit.Chem import AllChem
+
+try:
+    _RDKIT_VERSION = tuple(int(p) for p in rdkit.__version__.split(".")[:2])
+except (AttributeError, ValueError):
+    _RDKIT_VERSION = (0, 0)
 
 # --------------------------------------------------------------------------------------
 # Availability guards (deduped from the merged modules; supersets of what each needed)
@@ -938,6 +944,10 @@ _N_POSES = 8
 
 
 @unittest.skipUnless(_RDSHAPEALIGN, "rdShapeAlign not available")
+@unittest.skipIf(
+    _RDKIT_VERSION >= (2026, 3),
+    "rdkit/rdkit#8513 (pose-dependent raw AlignMol) is fixed upstream in RDKit >=2026.03",
+)
 class RawAlignMolIsPoseDependent(unittest.TestCase):
     """Sentinel: the unguarded rdShapeAlign call is pose-dependent (issue #8513).
 
@@ -1097,7 +1107,8 @@ class CrossBackendProtonationConsistency(unittest.TestCase):
 
     def test_all_available_backends_agree_on_dominant_charge(self):
         backends = (["RDKit"] if _DIMORPHITE else []) + (["CDPKit"] if _CDPKIT else []) + (["OpenEye"] if _OE_QUACPAC else [])
-        self.assertGreaterEqual(len(backends), 2, "need >=2 backends to compare")
+        if len(backends) < 2:
+            self.skipTest("need >=2 backends to compare")
         for smi, expected in CASES:
             charges = {b: self._charge(b, smi) for b in backends}
             for b, q in charges.items():
@@ -1571,6 +1582,7 @@ class ConformerCaps(unittest.TestCase):
         params = g._create_fresh_etkdg()
         self.assertEqual(params.timeout, 7)
 
+    @unittest.skipIf(not cg.CDPL_AVAILABLE, "CDPKit not available")
     def test_cdpkit_default_timeout_is_bounded(self):
         # was 3600s (1 HOUR per molecule!) -> CDPKit/supermol/eps0.3 ran ~31 min/epoch.
         # Bound it like RDKit so a pathological molecule can't dominate an epoch (audit 2026-06-24).

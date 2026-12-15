@@ -53,7 +53,7 @@ def enable_file_logger(log_folder, filename, debug=False, log_name=None, git_has
         # and other loggers dont seem to cause this problem
         loggers = logging.Logger.manager.loggerDict.keys()
         if 'qsprpred' in loggers:
-            logging.getLogger('qsprpred').disable = True
+            logging.getLogger('qsprpred').disabled = True
 
     return settings
 

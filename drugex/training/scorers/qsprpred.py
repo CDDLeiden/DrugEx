@@ -1,3 +1,5 @@
+import logging
+
 import numpy as np
 from drugex.logs import logger
 from drugex.training.scorers.interfaces import Scorer
@@ -112,12 +114,20 @@ class QSPRPredScorer(Scorer):
     def _get_predictions(self, mols):
         """Get the predictions or probabilities of the QSPRmodel as a 2D array."""
         include_app = self.app_domain in [True, 'invalid']
-        scores = self.model.predictMols(
-            mols,
-            use_probas=self.use_probas,
-            use_applicability_domain = self.app_domain if include_app else False,
-            **self.kwargs
-        )
+        qlogger = logging.getLogger("qsprpred")
+        prev_level = qlogger.level
+        if prev_level < logging.WARNING:
+            qlogger.setLevel(logging.WARNING)
+        try:
+            scores = self.model.predictMols(
+                mols,
+                use_probas=self.use_probas,
+                use_applicability_domain=self.app_domain if include_app else False,
+                **self.kwargs
+            )
+        finally:
+            if prev_level < logging.WARNING:
+                qlogger.setLevel(prev_level)
         if include_app:
             # separate the predictions and applicability of the molecules
             scores, app = scores
