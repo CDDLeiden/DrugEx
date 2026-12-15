@@ -288,6 +288,7 @@ class SchrodingerConformerGenerator(ConformerGenerator):
         max_heavy_atoms: int = 35,
         max_rotatable_bonds: int = 15,
         reactions: list[Callable] | None = None,
+        timeout: float = 120.0,
     ):
         if "SCHRODINGER" not in os.environ:
             raise RuntimeError("SCHRODINGER environment variable is not set")
@@ -297,6 +298,7 @@ class SchrodingerConformerGenerator(ConformerGenerator):
         self.max_heavy_atoms = max_heavy_atoms
         self.max_rotatable_bonds = max_rotatable_bonds
         self.reactions = reactions
+        self.timeout = timeout
 
     def _filter_mol(self, mol) -> bool:
         """Filter molecules based on heavy atoms and rotatable bonds"""
@@ -334,37 +336,35 @@ class SchrodingerConformerGenerator(ConformerGenerator):
         Returns:
             str: Path to the output SDF file containing generated conformers.
         """
-        currwd = os.getcwd()
-        os.chdir(out_dir)
-
-        mols = [Chem.MolFromSmiles(smi) for smi in smiles_list if smi is not None]
-
-        # Filter out unwanted molecules
-        mols = [mol for mol in mols if not self._filter_mol(mol)]
-
-        # apply reactions to hydrolyze beta-lactams and DBO scaffolds
-        mols = [self.apply_reactions(mol) for mol in mols if mol is not None]
-
-        # save rdkit mols to temporary sd file
-        tmp_infile = f"{out_dir}/input_mols.sdf"
+        # Preserve original input indices in mol_{i} titles so dropped/filtered entries never
+        # shift downstream molecule-to-score mapping (contract shared with RDKit/Omega/CDPKit).
+        tmp_infile = os.path.join(out_dir, "input_mols.sdf")
+        opts = StereoEnumerationOptions(
+            tryEmbedding=False,
+            onlyUnassigned=True,
+            rand=0xF00D,
+            maxIsomers=self.max_isomers,
+        )
         with Chem.SDWriter(tmp_infile) as w:
-            for i, mol in enumerate(mols):
+            for i, smi in enumerate(smiles_list):
+                if smi is None:
+                    continue
+                mol = Chem.MolFromSmiles(smi)
+                if mol is None or self._filter_mol(mol):
+                    continue
+                mol = self.apply_reactions(mol)
+                if mol is None:
+                    continue
                 mol.SetProp("_Name", f"mol_{i}")
-                # get isomers
-                opts = StereoEnumerationOptions(
-                    tryEmbedding=False,
-                    onlyUnassigned=False,
-                    rand=0xF00D,
-                    maxIsomers=self.max_isomers,
-                )
                 for j, iso in enumerate(EnumerateStereoisomers(mol, opts)):
-                    iso.SetProp("_Name", f"mol_{i}+{j}")
+                    if iso is None:
+                        continue
+                    iso = Chem.AddHs(iso)
                     if iso is not None:
-                        iso = Chem.AddHs(iso)
-                    if iso is not None:
+                        iso.SetProp("_Name", f"mol_{i}+{j}")
                         w.write(iso)
 
-        # run confgenx
+        # run confgenx without mutating process cwd
         confgenx_cmd = [
             f"{os.environ['SCHRODINGER']}/confgenx",
             tmp_infile,
@@ -373,10 +373,10 @@ class SchrodingerConformerGenerator(ConformerGenerator):
             str(self.max_conformers),
         ]
         print("Running confgenx with command:", " ".join(confgenx_cmd))
-        subprocess.run(confgenx_cmd, check=True)
+        subprocess.run(confgenx_cmd, cwd=out_dir, check=True, timeout=self.timeout)
 
         # convert maegz file to sdf
-        tmp_outfile = f"{out_dir}/output_conformers.sdf"
+        tmp_outfile = os.path.join(out_dir, "output_conformers.sdf")
         sdconvert_cmd = [
             f"{os.environ['SCHRODINGER']}/utilities/sdconvert",
             "-imae",
@@ -384,7 +384,7 @@ class SchrodingerConformerGenerator(ConformerGenerator):
             "-osd",
             tmp_outfile,
         ]
-        subprocess.run(sdconvert_cmd, check=True)
+        subprocess.run(sdconvert_cmd, cwd=out_dir, check=True, timeout=self.timeout)
 
         # read in sdf file, and add 0.01 to all coordinates
         # this prevents issues with ROCS if all coordinates of a dimension are 0
@@ -393,12 +393,13 @@ class SchrodingerConformerGenerator(ConformerGenerator):
         suppl = Chem.SDMolSupplier(tmp_outfile, removeHs=False)
         corrected_mols = []
         for mol in suppl:
-            if mol is not None:
-                for atom in mol.GetAtoms():
-                    pos = mol.GetConformer().GetAtomPosition(atom.GetIdx())
-                    new_pos = (pos.x, pos.y, pos.z + 0.01)
-                    mol.GetConformer().SetAtomPosition(atom.GetIdx(), new_pos)
-                corrected_mols.append(mol)
+            if mol is None or mol.GetNumConformers() == 0:
+                continue
+            conf = mol.GetConformer()
+            for atom in mol.GetAtoms():
+                pos = conf.GetAtomPosition(atom.GetIdx())
+                conf.SetAtomPosition(atom.GetIdx(), (pos.x, pos.y, pos.z + 0.01))
+            corrected_mols.append(mol)
 
         # write modified sdf file
         with Chem.SDWriter(tmp_outfile) as w:
@@ -406,7 +407,6 @@ class SchrodingerConformerGenerator(ConformerGenerator):
                 if mol is not None:
                     w.write(mol)
 
-        os.chdir(currwd)
         return tmp_outfile
 
 

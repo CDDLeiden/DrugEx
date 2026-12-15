@@ -32,7 +32,7 @@ except ImportError:
     MAX_ISOMERS = 4
     MAX_HEAVY_ATOMS = 45
     MAX_ROTATABLE_BONDS = 15
-    ROCS_THRESHOLD = 1.2
+    ROCS_THRESHOLD = 0.871
 
 
 def load_datasets(

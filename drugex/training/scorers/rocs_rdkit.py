@@ -1,8 +1,9 @@
 """RDKit-based ROCS scorer."""
+import math
 import os
 import tempfile
 from collections import defaultdict
-from multiprocessing import cpu_count
+from multiprocessing import TimeoutError as MPTimeoutError, cpu_count
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -12,7 +13,7 @@ from rdkit.Chem import rdShapeAlign, AllChem, ChemicalFeatures, rdMolTransforms
 from drugex.training.scorers.interfaces import ConformerGenerator, Scorer
 from drugex.training.scorers.oe_color_smarts import OE_MILLS_DEAN_PATTERNS
 from drugex.training.scorers.parallel import (
-    pool_context, capped_n_jobs, mol_timeout, molecule_time_limit, ScoreTimeout,
+    pool_context, capped_n_jobs, score_timeout, mol_timeout, molecule_time_limit, ScoreTimeout,
 )
 
 _RDKIT_WORKER_SETTINGS: Dict[str, object] = {}
@@ -128,6 +129,8 @@ def _annotate_color_features(mol: Chem.Mol, color_ff: str = "default") -> Chem.M
             "PUBCHEM_PHARMACOPHORE_FEATURES",
             f"{len(lines)}\n" + "\n".join(lines) + "\n",
         )
+    elif mol.HasProp("PUBCHEM_PHARMACOPHORE_FEATURES"):
+        mol.ClearProp("PUBCHEM_PHARMACOPHORE_FEATURES")
     return mol
 
 
@@ -148,11 +151,18 @@ def _tversky_from_tanimoto(
     weighted Tversky that legitimately means "reference fully covered" (saturates at 1.0).
     ``alpha`` weights ``self_a`` (pass the REFERENCE self-overlap as ``self_a``).
     """
+    if not (
+        math.isfinite(tanimoto) and math.isfinite(self_a) and math.isfinite(self_b)
+    ):
+        return 0.0
     o_ab = tanimoto * (self_a + self_b) / (1.0 + tanimoto) if tanimoto > 0.0 else 0.0
     den = o_ab + alpha * (self_a - o_ab) + beta * (self_b - o_ab)
-    if den <= 1e-12:
+    if not math.isfinite(den) or den <= 1e-12:
         return 0.0
-    return max(0.0, min(1.0, o_ab / den))
+    val = o_ab / den
+    if not math.isfinite(val):
+        return 0.0
+    return max(0.0, min(1.0, val))
 
 
 def _self_overlaps(mol: Chem.Mol, conf_id: int, opts) -> Tuple[float, float]:
@@ -256,15 +266,14 @@ def _score_single_reference(
     if query_mol.GetNumConformers() == 0 or ref_mol.GetNumConformers() == 0:
         return 0.0
 
-    # Activate the 6-type color path (incl. hydrophobe) by annotating both molecules.
-    # Idempotent: each molecule is annotated once (refs/queries reused across calls), and
-    # the per-conformer Chem.Mol copies below inherit the property. Annotation runs when the
-    # caller asks for injection OR selects a non-default FF (an explicit FF means "inject it").
+    # Operate on copies so caller-owned query_mol and ref_mol are never mutated and any
+    # pre-existing foreign/stale PUBCHEM_PHARMACOPHORE_FEATURES property is overwritten cleanly
+    # for the requested color_ff.
+    query_work = Chem.Mol(query_mol)
+    ref_canon = Chem.Mol(ref_mol)
     if (inject_color or color_ff != "default") and use_colors:
-        if not query_mol.HasProp("PUBCHEM_PHARMACOPHORE_FEATURES"):
-            _annotate_color_features(query_mol, color_ff=color_ff)
-        if not ref_mol.HasProp("PUBCHEM_PHARMACOPHORE_FEATURES"):
-            _annotate_color_features(ref_mol, color_ff=color_ff)
+        _annotate_color_features(query_work, color_ff=color_ff)
+        _annotate_color_features(ref_canon, color_ff=color_ff)
 
     # Drive the alignment OPTIMIZATION objective from the requested score mode so that
     # color/combo modes co-optimize color rather than reading it off a shape-optimized
@@ -284,8 +293,8 @@ def _score_single_reference(
         alpha, beta = _TVERSKY_AB[score_variant]
         _opts = rdShapeAlign.ShapeInputOptions()
         _opts.useColors = use_colors
-        ref_self = {rc.GetId(): _self_overlaps(ref_mol, rc.GetId(), _opts) for rc in ref_mol.GetConformers()}
-        qry_self = {qc.GetId(): _self_overlaps(query_mol, qc.GetId(), _opts) for qc in query_mol.GetConformers()}
+        ref_self = {rc.GetId(): _self_overlaps(ref_canon, rc.GetId(), _opts) for rc in ref_canon.GetConformers()}
+        qry_self = {qc.GetId(): _self_overlaps(query_work, qc.GetId(), _opts) for qc in query_work.GetConformers()}
 
     # --- Pose-dependence guard (issue #8513): canonicalize both molecules into their inertial
     # frame, then start the probe from each principal-axis sign assignment and keep the best
@@ -293,15 +302,14 @@ def _score_single_reference(
     # original-frame Tversky self-overlaps, which are pose-invariant) are untouched. The
     # reference frame is canonicalized ONCE per ref_conf (hoisted out of the query loop) and
     # reused so it stays fixed while the probe is flipped.
-    ref_canon = Chem.Mol(ref_mol)
-    for ref_conf in ref_mol.GetConformers():
+    for ref_conf in ref_canon.GetConformers():
         _canonicalize_conformer_inplace(ref_canon, ref_conf.GetId())
 
     best_score = 0.0
-    for query_conf in query_mol.GetConformers():
-        probe_canon = Chem.Mol(query_mol)
+    for query_conf in query_work.GetConformers():
+        probe_canon = Chem.Mol(query_work)
         _canonicalize_conformer_inplace(probe_canon, query_conf.GetId())
-        for ref_conf in ref_mol.GetConformers():
+        for ref_conf in ref_canon.GetConformers():
             for signs in _AXIS_SIGN_FLIPS:
                 probe_copy = _flip_conformer(probe_canon, query_conf.GetId(), signs)
                 try:
@@ -656,7 +664,8 @@ class RDKitROCSScorer(Scorer):
             if prefix == "RDKit_Aggregate":
                 return [f"{prefix}_{refs}refs_{self.score_type}{sfx}"]
             return [f"{prefix}_{self.score_type}{sfx}"]
-        return [f"RDKit_{name}{sfx}" for name in self.group_names]
+        mode_sfx = f"_{self.score_type}" if self.score_type != "TanimotoCombo" else ""
+        return [f"RDKit_{name}{mode_sfx}{sfx}" for name in self.group_names]
 
     @staticmethod
     def _deduplicate_smiles(
@@ -716,16 +725,26 @@ class RDKitROCSScorer(Scorer):
             if not mol_conformers:
                 continue
             group_scores = np.zeros(num_groups)
-            for conf_mol in mol_conformers:
-                for group_idx, ref_indices in enumerate(self.group_to_indices):
-                    for ref_idx in ref_indices:
-                        ref_mol = self.reference_mols[ref_idx]
-                        score = _score_single_reference(
-                            conf_mol, ref_mol, self.score_type, self.use_colors,
-                            self.inject_color, self.score_variant, self.color_ff,
-                        )
-                        if score > group_scores[group_idx]:
-                            group_scores[group_idx] = score
+            try:
+                with molecule_time_limit(mol_timeout()):
+                    for conf_mol in mol_conformers:
+                        if conf_mol is None or conf_mol.GetNumConformers() == 0:
+                            continue
+                        for group_idx, ref_indices in enumerate(self.group_to_indices):
+                            for ref_idx in ref_indices:
+                                ref_mol = self.reference_mols[ref_idx]
+                                score = _score_single_reference(
+                                    conf_mol, ref_mol, self.score_type, self.use_colors,
+                                    self.inject_color, self.score_variant, self.color_ff,
+                                )
+                                if score > group_scores[group_idx]:
+                                    group_scores[group_idx] = score
+            except ScoreTimeout:
+                group_scores = np.zeros(num_groups)
+            except (RuntimeError, ValueError, AttributeError, TypeError) as exc:
+                import sys
+                print(f"Warning: Error scoring molecule {mol_id}: {exc}", file=sys.stderr)
+                group_scores = np.zeros(num_groups)
             scores_unique[mol_id] = group_scores
             if self.show_progress and (mol_id + 1) % 100 == 0:
                 print(f"  Scored {mol_id + 1}/{unique_count} unique molecules")
@@ -810,6 +829,7 @@ class RDKitROCSScorer(Scorer):
                 ]
                 effective_jobs = max(1, self.n_jobs)
                 chunksize = max(1, unique_count // (effective_jobs * 4))
+                timeout = score_timeout()
 
                 try:
                     # forkserver (via DRUGEX_MP_CONTEXT) avoids the fork-after-threads
@@ -828,7 +848,13 @@ class RDKitROCSScorer(Scorer):
                             self.color_ff,
                         ),
                     ) as pool:
-                        if self.show_progress:
+                        if timeout is not None:
+                            results = pool.map_async(
+                                _score_molecule_rdkit_worker,
+                                worker_args,
+                                chunksize=chunksize,
+                            ).get(timeout=timeout)
+                        elif self.show_progress:
                             try:
                                 from tqdm import tqdm
 
@@ -862,6 +888,13 @@ class RDKitROCSScorer(Scorer):
                     for mol_id, group_scores in results:
                         if 0 <= mol_id < unique_count and len(group_scores) == num_groups:
                             scores_unique[mol_id] = np.asarray(group_scores)
+                except MPTimeoutError:
+                    # Batch backstop fired: do not fall back to sequential (would re-hit hang).
+                    if self.show_progress:
+                        print(
+                            f"Warning: RDKit scoring timed out after {timeout}s; "
+                            f"{len(worker_args)} molecules left unscored (->0)"
+                        )
                 except Exception as exc:
                     if self.show_progress:
                         print(

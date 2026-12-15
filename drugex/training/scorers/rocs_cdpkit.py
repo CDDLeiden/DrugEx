@@ -102,6 +102,7 @@ class CDPKitWorkerContext:
     opt_mode: str = "combo"
     score_variant: str = "tanimoto"
     color_ff: str = "default"
+    reference_paths: Optional[List[str]] = None
 
 
 class CDPKitScoringWorker:
@@ -120,68 +121,100 @@ class CDPKitScoringWorker:
     """
 
     _context: ClassVar[Optional[CDPKitWorkerContext]] = None
+    _ref_shapes: ClassVar[List] = []
+    _mols_by_id: ClassVar[Optional[Dict[int, List]]] = None
 
     @staticmethod
     def initialize(context: CDPKitWorkerContext) -> None:
         """Initialize worker with shared context.
 
-        Called once per worker process by Pool's initializer.
-        Stores context at class level within the worker process.
-
-        Args:
-            context: The CDPKitWorkerContext containing reference shapes and config.
+        Rebuilds non-picklable CDPL reference shapes from ``reference_paths`` when
+        ``reference_shapes`` was omitted across a forkserver/spawn Pool boundary, and
+        indexes the conformer SDF once per worker so ``__call__`` is O(1) instead of
+        re-scanning the full SDF for every molecule.
         """
         CDPKitScoringWorker._context = context
+        if context.reference_shapes:
+            CDPKitScoringWorker._ref_shapes = list(context.reference_shapes)
+        elif context.reference_paths and CDPL_AVAILABLE:
+            shape_gen = CDPLShape.GaussianShapeGenerator()
+            shape_gen.generatePharmacophoreShape(True)
+            shape_gen.multiConformerMode(False)
+            if context.color_ff == "oe_mills_dean":
+                shape_gen.setPharmacophoreGenerator(_get_oe_pharm_generator())
+            rebuilt = []
+            for path in context.reference_paths:
+                reader = CDPLChem.FileSDFMoleculeReader(path)
+                while True:
+                    mol = CDPLChem.BasicMolecule()
+                    if not reader.read(mol):
+                        break
+                    if mol.getNumAtoms() <= 0:
+                        continue
+                    try:
+                        CDPLPharm.prepareForPharmacophoreGeneration(mol)
+                        ss = shape_gen.generate(mol)
+                        if ss.getSize() > 0:
+                            rebuilt.append(ss.getElement(0))
+                    except (RuntimeError, ValueError):
+                        continue
+            CDPKitScoringWorker._ref_shapes = rebuilt
+        else:
+            CDPKitScoringWorker._ref_shapes = []
 
-    def __call__(self, mol_id: int) -> Tuple[int, List[float]]:
-        """Score a single molecule.
-
-        This method is called by pool.map() for each molecule ID.
-        Accesses the context set up by initialize().
-
-        Args:
-            mol_id: Index of the molecule to score.
-
-        Returns:
-            Tuple of (mol_id, list of scores per group).
-        """
-        ctx = CDPKitScoringWorker._context
-        if ctx is None:
-            return mol_id, []
-
-        num_groups = len(ctx.group_to_indices) if ctx.group_to_indices else 0
-        if not ctx.conf_file or not os.path.exists(ctx.conf_file) or num_groups == 0:
-            return mol_id, [0.0] * num_groups
-
-        group_scores = [0.0] * num_groups
-        try:
-            # Per-molecule wall-clock cap: a pathological molecule whose shape alignment (or
-            # other unbounded step) spins would otherwise wedge this worker — and via the
-            # serial fallback the whole epoch (cell 615). On timeout score it 0 (invalid) and
-            # let the worker survive so the rest of the batch completes. No-op unless
-            # DRUGEX_SCORE_MOL_TIMEOUT is set.
-            with molecule_time_limit(mol_timeout()):
-                # Re-read SDF and process only conformers for this mol_id
-                reader = CDPLChem.FileSDFMoleculeReader(ctx.conf_file)
-                target_prefix = f"mol_{mol_id}+"
+        # Single-pass load of conformer SDF into {mol_id: [BasicMolecule, ...]}
+        mols_by_id: Dict[int, List] = defaultdict(list)
+        if CDPL_AVAILABLE and context.conf_file and os.path.exists(context.conf_file):
+            try:
+                reader = CDPLChem.FileSDFMoleculeReader(context.conf_file)
                 while True:
                     m = CDPLChem.BasicMolecule()
                     if not reader.read(m):
                         break
                     try:
                         name = CDPLChem.getName(m)
+                        mid = int(name.split("+")[0].split("_")[1])
+                        mols_by_id[mid].append(m)
                     except Exception:
                         continue
-                    if not name or not name.startswith(target_prefix):
-                        continue
-                    # Generate shapes for all conformers of this record and evaluate best
+            except Exception:
+                pass
+        CDPKitScoringWorker._mols_by_id = mols_by_id
+
+    def __call__(self, mol_id: int) -> Tuple[int, List[float]]:
+        """Score a single molecule.
+
+        This method is called by pool.map() for each molecule ID.
+        Accesses the context set up by initialize().
+        """
+        ctx = CDPKitScoringWorker._context
+        if ctx is None:
+            return mol_id, []
+
+        num_groups = len(ctx.group_to_indices) if ctx.group_to_indices else 0
+        ref_shapes = CDPKitScoringWorker._ref_shapes or ctx.reference_shapes
+        if not ref_shapes or num_groups == 0:
+            return mol_id, [0.0] * num_groups
+
+        mol_records = (
+            CDPKitScoringWorker._mols_by_id.get(mol_id, [])
+            if CDPKitScoringWorker._mols_by_id is not None
+            else []
+        )
+        if not mol_records:
+            return mol_id, [0.0] * num_groups
+
+        group_scores = [0.0] * num_groups
+        try:
+            with molecule_time_limit(mol_timeout()):
+                for m in mol_records:
                     query_shapes = _generate_shape_helper(m, ctx.color_ff)
                     if not query_shapes:
                         continue
                     for group_idx, ref_indices in enumerate(ctx.group_to_indices):
                         best = group_scores[group_idx]
                         for ref_idx in ref_indices:
-                            ref_shape = ctx.reference_shapes[ref_idx]
+                            ref_shape = ref_shapes[ref_idx]
                             for query_shape in query_shapes:
                                 score = _align_and_score_helper(
                                     query_shape, ref_shape, ctx.opt_mode, ctx.score_variant
@@ -370,6 +403,7 @@ class CDPKitROCSScorer(Scorer):
 
         self.reference_mols: List = []
         self.reference_shapes: List = []
+        self.reference_paths: List[str] = []
         self.group_to_indices: List[List[int]] = []
         self._load_reference_groups()
 
@@ -420,6 +454,7 @@ class CDPKitROCSScorer(Scorer):
                 mols = self._load_reference_molecules(path)
                 if not mols:
                     raise ValueError(f"No valid molecules loaded from {path}")
+                self.reference_paths.append(path)
                 for mol in mols:
                     shape = self._generate_gaussian_shape(mol)
                     if shape is None:
@@ -513,7 +548,10 @@ class CDPKitROCSScorer(Scorer):
             elif isinstance(mol, str):
                 smiles_list.append(mol)
             else:
-                smiles_list.append(Chem.MolToSmiles(mol))
+                try:
+                    smiles_list.append(Chem.MolToSmiles(mol))
+                except Exception:
+                    smiles_list.append(None)
 
         unique_smiles, unique_to_original = self._deduplicate_smiles(smiles_list)
         if not unique_smiles:
@@ -552,20 +590,33 @@ class CDPKitROCSScorer(Scorer):
             num_unique = len(unique_smiles)
             scores_unique = np.zeros((num_unique, num_groups), dtype=np.float32)
 
-            # Create worker context and callable worker instance
-            context = CDPKitWorkerContext(
+            # Create worker contexts: serial keeps precomputed shapes; parallel ships
+            # picklable reference_paths so forkserver/spawn Pools don't fail pickling CDPL C++
+            # GaussianShape objects.
+            ref_paths = getattr(self, "reference_paths", None)
+            serial_context = CDPKitWorkerContext(
                 reference_shapes=self.reference_shapes,
                 group_to_indices=self.group_to_indices,
                 conf_file=conf_file,
                 opt_mode=self.opt_mode,
                 score_variant=self.score_variant,
                 color_ff=self.color_ff,
+                reference_paths=ref_paths,
+            )
+            parallel_context = CDPKitWorkerContext(
+                reference_shapes=[] if ref_paths else self.reference_shapes,
+                group_to_indices=self.group_to_indices,
+                conf_file=conf_file,
+                opt_mode=self.opt_mode,
+                score_variant=self.score_variant,
+                color_ff=self.color_ff,
+                reference_paths=ref_paths,
             )
             worker = CDPKitScoringWorker()
 
             if self.n_jobs == 1:
                 # Sequential mode: initialize and call worker directly
-                worker.initialize(context)
+                worker.initialize(serial_context)
                 for mol_id in range(num_unique):
                     if mol_id not in present_ids:
                         continue
@@ -582,9 +633,15 @@ class CDPKitROCSScorer(Scorer):
                     with pool_context().Pool(
                         self.n_jobs,
                         initializer=CDPKitScoringWorker.initialize,
-                        initargs=(context,),
+                        initargs=(parallel_context,),
                     ) as pool:
-                        if self.show_progress:
+                        if timeout is not None:
+                            # map_async(...).get(timeout) bounds the batch even when
+                            # show_progress=True (pool.imap has no timeout).
+                            results = pool.map_async(
+                                worker, worker_args, chunksize=chunksize
+                            ).get(timeout=timeout)
+                        elif self.show_progress:
                             try:
                                 from tqdm import tqdm
 
@@ -600,9 +657,6 @@ class CDPKitROCSScorer(Scorer):
                                     worker, worker_args, chunksize=chunksize
                                 ).get(timeout=timeout)
                         else:
-                            # map_async(...).get(timeout) bounds the batch: if a molecule hangs
-                            # in a pure-C step the per-molecule SIGALRM can't interrupt, the get
-                            # times out and the with-exit terminates the wedged worker.
                             results = pool.map_async(
                                 worker, worker_args, chunksize=chunksize
                             ).get(timeout=timeout)
@@ -627,7 +681,7 @@ class CDPKitROCSScorer(Scorer):
                     # Transient parallel failure (NOT a hang). The serial path is bounded
                     # per-molecule by the worker's SIGALRM (molecule_time_limit), so it cannot
                     # hang either.
-                    worker.initialize(context)
+                    worker.initialize(serial_context)
                     for mol_id in range(num_unique):
                         if mol_id not in present_ids:
                             continue

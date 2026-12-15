@@ -1,6 +1,8 @@
 """OpenEye-ROCS based ROCS scorer."""
+import math
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import warnings
@@ -137,8 +139,15 @@ class OpenEyeROCSScorer(Scorer):
 
         self.conformer_generator = conformer_generator
 
-        # Convert to list and validate
-        self.queries = references
+        # Copy caller dict before normalizing string values to lists
+        assert isinstance(references, dict), (
+            "references must be a dictionary with keys as reference group names and values "
+            "as file paths"
+        )
+        self.queries = {
+            name: ([qf] if isinstance(qf, str) else list(qf))
+            for name, qf in references.items()
+        }
         self._validate_query_files()
 
         self.score_type = score_type
@@ -265,8 +274,9 @@ class OpenEyeROCSScorer(Scorer):
     def getScores(self, mols, frags=None) -> np.ndarray:
         """Score molecules using one or more ROCS queries"""
         if not mols:
-            print("No molecules to score")
-            return np.zeros(0)
+            if self.show_progress:
+                print("No molecules to score")
+            return np.zeros((0, len(self.queries)), dtype=np.float32)
 
         timer = oechem.OEWallTimer() if self.show_progress else None
         num_input_mols = len(mols)
@@ -388,16 +398,27 @@ class OpenEyeROCSScorer(Scorer):
     def _score_single_query(self, conf_file, query_file: str) -> dict:
         """Score molecules against a single reference file and return as dict"""
         scores = {}
-        print("Scoring with reference file:", query_file)
+        if self.show_progress:
+            print("Scoring with reference file:", query_file)
 
         with _managed_tmpdir() as tmpdir:
             if not conf_file:
-                print("No valid molecules written to input file")
+                if self.show_progress:
+                    print("No valid molecules written to input file")
                 return scores
-            # Execute ROCS
-            output_file = self._execute_rocs(query_file, conf_file, tmpdir)
+            # Execute ROCS; degrade cleanly to 0-scores on transient CLI/timeout failures
+            try:
+                output_file = self._execute_rocs(query_file, conf_file, tmpdir)
+            except RuntimeError as exc:
+                warnings.warn(
+                    f"OpenEye ROCS scoring failed for {query_file}: {exc}; returning 0-scores",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return scores
             if not output_file:
-                print("ROCS execution failed or output file not created")
+                if self.show_progress:
+                    print("ROCS execution failed or output file not created")
                 return scores
 
             scores = self._parse_results(output_file)
@@ -419,21 +440,33 @@ class OpenEyeROCSScorer(Scorer):
             if not shutil.which(self.binary_path):
                 raise RuntimeError(f"ROCS binary not found: {self.binary_path}")
 
-            # Execute ROCS with timing
+            # Execute ROCS in its own process group so timeout kills MPI child ranks too
             rocs_timer = oechem.OEWallTimer() if self.show_progress else None
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=self.timeout,
+                start_new_session=True,
             )
+            try:
+                _, stderr = proc.communicate(timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.communicate()
+                raise RuntimeError(
+                    f"ROCS execution timed out after {self.timeout}s"
+                )
 
             if self.show_progress and rocs_timer and rocs_timer.Elapsed() > 2.0:
                 print(f"  ROCS execution: {rocs_timer.Elapsed():.1f}s")
 
-            if result.returncode != 0:
+            if proc.returncode != 0:
                 raise RuntimeError(
-                    f"ROCS failed with return code {result.returncode}:\n{result.stderr}"
+                    f"ROCS failed with return code {proc.returncode}:\n{stderr}"
                 )
 
             if not os.path.exists(output_file):
@@ -442,12 +475,8 @@ class OpenEyeROCSScorer(Scorer):
             if os.path.getsize(output_file) == 0:
                 raise RuntimeError(f"ROCS output file is empty: {output_file}")
 
-        except RuntimeError as e:
-            raise RuntimeError(e)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(
-                f"ROCS execution timed out after {self.timeout}s"
-            )
+        except RuntimeError:
+            raise
         except Exception as e:
             raise RuntimeError(f"ROCS execution failed: {e}")
 
@@ -478,16 +507,29 @@ class OpenEyeROCSScorer(Scorer):
         for _, row in df.iterrows():
             # Extract molecule ID from "mol_<id>+<conf>"
             try:
-                mol_id = int(row["Name"].split("+")[0].split("_")[1])
-            except IndexError:
-                raise ValueError(f"Invalid molecule name format: {row['Name']}")
-            conf_score = float(row[self._score_column])
+                mol_id = int(str(row["Name"]).split("+")[0].split("_")[1])
+            except (IndexError, ValueError):
+                continue
+            try:
+                conf_score = float(row[self._score_column])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(conf_score):
+                continue
             mol_max_score = scores.get(mol_id, 0.0)
             scores[mol_id] = max(mol_max_score, conf_score)
 
         return scores
 
     def getKey(self) -> List[str]:
-        """Return scorer identifier (suffixed by non-default score_variant so keys don't collide)."""
-        sfx = f"_{self.score_variant}" if self.score_variant != "tanimoto" else ""
+        """Return scorer identifier (suffixed by non-default mode/variant so keys don't collide)."""
+        sfx = ""
+        if self.shape_only or self.score_type == "ShapeTanimoto":
+            sfx += "_shape"
+        elif self.score_type == "ColorTanimoto":
+            sfx += "_color"
+        elif self.score_type != "TanimotoCombo":
+            sfx += f"_{self.score_type}"
+        if self.score_variant != "tanimoto":
+            sfx += f"_{self.score_variant}"
         return [f"ROCS_{name}{sfx}" for name in self.queries.keys()]

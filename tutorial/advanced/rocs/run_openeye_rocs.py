@@ -34,13 +34,15 @@ from drugex.training.rewards import ParetoCrowdingDistance
 from drugex.training.scorers.modifiers import SmoothClippedScore
 from drugex.training.scorers.properties import Property
 
-try:
-    from drugex.training.scorers.conformer_generators import OmegaConformerGenerator
-    from drugex.training.scorers.rocs_openeye import OpenEyeROCSScorer
-    OPENEYE_AVAILABLE = True
-except ImportError:
+from drugex.training.scorers.conformer_generators import (
+    OE_AVAILABLE,
+    OmegaConformerGenerator,
+)
+from drugex.training.scorers.rocs_openeye import OpenEyeROCSScorer
+
+OPENEYE_AVAILABLE = OE_AVAILABLE
+if not OPENEYE_AVAILABLE:
     print("OpenEye not available. Install OpenEye toolkit and configure license")
-    OPENEYE_AVAILABLE = False
 
 ROCS_BINARY = shutil.which('rocs') if OPENEYE_AVAILABLE else None
 
@@ -234,12 +236,12 @@ def main() -> None:
     torch.manual_seed(0)
     np.random.seed(0)
 
-    # Define paths
-    ROOT = Path.cwd()
+    # Define paths relative to this script (independent of cwd)
+    ROOT = Path(__file__).resolve().parent
     CCR2_SDF = ROOT / 'rocs_rl_ccr/rdkit_cdpkit/CCR2_reference_ligands.sdf'
     MODEL_DIR = ROOT / 'demo_out/models'
     OUTPUT_DIR = ROOT / 'rl_runs_demo/openeye_rl'
-    PRETRAINED_DIR = Path("../../data/models/pretrained/smiles-rnn/Papyrus05.5_smiles_rnn_PT")
+    PRETRAINED_DIR = ROOT.parents[2] / 'data/models/pretrained/smiles-rnn/Papyrus05.5_smiles_rnn_PT'
 
     FINETUNE_BASE = MODEL_DIR / 'CCR2_finetuned'
     FINETUNE_CHECKPOINT = FINETUNE_BASE.with_suffix('.pkg')
@@ -297,7 +299,7 @@ def main() -> None:
     print(f"Model saved: {output_base}.pkg")
 
     if metrics_df is not None:
-        final = metrics_df[['epoch', 'desired_ratio', 'avg_amean']].tail(3)
+        final = metrics_df[['Epoch', 'desired_ratio', 'avg_amean']].tail(3)
         print(f"\nFinal epochs:\n{final.to_string(index=False)}")
 
     # Generate molecules

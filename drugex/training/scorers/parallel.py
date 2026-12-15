@@ -9,8 +9,11 @@ worker wedges and ``pool.map`` blocks forever. This is probabilistic and worsens
 count; it hung cdpkit/supermol/eps0.3/pt_pt (cell 615) at n_jobs=62, epoch 8.
 
 ``forkserver`` forks workers from a clean intermediary process that never had those threads,
-so it sidesteps the deadlock; unlike ``spawn`` it does not re-import ``__main__`` (the RL
-training runs from a ``python << PYEOF`` heredoc, which has no importable main module).
+so it sidesteps the deadlock. Note that on Python 3.11+, ``forkserver`` (like ``spawn``)
+still invokes ``spawn._main`` / ``runpy`` on ``__main__.__file__`` when present, so running
+from a stdin heredoc (``python << PYEOF``, where ``__main__.__file__ == '<stdin>'``) would
+crash-loop workers; ``pool_context`` detects non-file ``__main__`` and falls back to
+``default`` (``fork``) with a warning.
 
 ``DRUGEX_MP_CONTEXT`` (``fork`` | ``forkserver`` | ``spawn``) selects the method. The default
 is ``fork`` so external users see byte-for-byte unchanged behaviour; the CCR2 RL scripts set
@@ -21,7 +24,9 @@ from __future__ import annotations
 import multiprocessing as mp
 import os
 import signal
+import sys
 import threading
+import warnings
 from contextlib import contextmanager
 
 
@@ -31,8 +36,20 @@ class ScoreTimeout(Exception):
 
 def pool_context(default: str = "fork"):
     """Return the multiprocessing context for scorer Pools, honouring DRUGEX_MP_CONTEXT.
-    An unknown/unavailable method falls back to ``default``."""
+    An unknown/unavailable method (or ``forkserver``/``spawn`` invoked from a non-file
+    ``__main__`` such as a ``python << PYEOF`` heredoc) falls back to ``default``."""
     method = os.environ.get("DRUGEX_MP_CONTEXT") or default
+    if method in ("forkserver", "spawn"):
+        main_mod = sys.modules.get("__main__")
+        main_file = getattr(main_mod, "__file__", None) if main_mod is not None else None
+        if not main_file or main_file == "<stdin>" or not os.path.exists(main_file):
+            warnings.warn(
+                f"DRUGEX_MP_CONTEXT={method!r} requires a real script file for __main__ "
+                f"(got {main_file!r}); falling back to {default!r}.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            method = default
     try:
         return mp.get_context(method)
     except ValueError:
