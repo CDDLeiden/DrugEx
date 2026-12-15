@@ -47,13 +47,10 @@ def enable_file_logger(log_folder, filename, debug=False, log_name=None, git_has
     config.init_logfile(log, json.dumps(init_data, sort_keys=False, indent=2))
     
     if not debug:
-        # Disable 'qsprpred' logger if it exists
-        # This is a hack to prevent the 'qsprpred' logger from writing to the log file
-        # but this should be already disabled by the 'disable_existing_loggers' flag
-        # and other loggers dont seem to cause this problem
-        loggers = logging.Logger.manager.loggerDict.keys()
-        if 'qsprpred' in loggers:
-            logging.getLogger('qsprpred').disabled = True
+        # Unconditionally disable the 'qsprpred' logger (pre-creating it in loggerDict
+        # even when qsprpred is imported after enable_file_logger) to prevent it from
+        # writing to the DrugEx log file.
+        logging.getLogger('qsprpred').disabled = True
 
     return settings
 

@@ -34,21 +34,34 @@ ROCS scorers accept reference ligands in multiple formats:
 
 **Examples:**
 ```python
+from drugex.training.scorers.conformer_generators import (
+    CDPKitConformerGenerator,
+    OmegaConformerGenerator,
+    RDKitConformerGenerator,
+)
+from drugex.training.scorers.rocs_cdpkit import CDPKitROCSScorer
+from drugex.training.scorers.rocs_openeye import OpenEyeROCSScorer
+from drugex.training.scorers.rocs_rdkit import RDKitROCSScorer
+
 # Single reference file
-scorer = RDKitROCSScorer(references="reference.sdf")
+rdkit_gen = RDKitConformerGenerator()
+scorer = RDKitROCSScorer(rdkit_gen, references="reference.sdf")
 
 # Multiple reference files
-scorer = RDKitROCSScorer(references=["ref1.sdf", "ref2.sdf"])
+scorer = RDKitROCSScorer(rdkit_gen, references=["ref1.sdf", "ref2.sdf"])
 
-# Shape Query with OpenEye backend
-scorer = OpenEyeROCSScorer(references="reference.sq")
+# Shape Query with OpenEye backend (references must map group names to paths)
+omega_gen = OmegaConformerGenerator()
+scorer = OpenEyeROCSScorer(omega_gen, references={"CCR2": ["reference.sq"]})
 
 # Grouped scoring (multiple binding modes)
+cdpkit_gen = CDPKitConformerGenerator()
 scorer = CDPKitROCSScorer(
-    group_definitions=[
-        ("active_site", ["active1.sdf"]),
-        ("allosteric", ["allosteric1.sdf"])
-    ]
+    cdpkit_gen,
+    references={
+        "active_site": ["active1.sdf"],
+        "allosteric": ["allosteric1.sdf"],
+    },
 )
 ```
 
@@ -178,7 +191,7 @@ Key parameters in `config.py`:
 
 ## Alternative ROCS Backends
 
-**CDPKit (Open Source):** Open-source. Install: `pip install cdpkit`, then run `python run_cdpkit_rocs.py`.
+**CDPKit (Open Source):** Open-source. Install: `conda install -c conda-forge cdpkit`, then run `python run_cdpkit_rocs.py`.
 
 **OpenEye (Commercial):** Requires valid license. Run `python run_openeye_rocs.py --use-gpu`.
 
@@ -201,7 +214,7 @@ python prepare_models.py
 
 **CDPKit installation:**
 ```bash
-pip install cdpkit
+conda install -c conda-forge cdpkit
 ```
 
 **OpenEye license:**

@@ -121,7 +121,7 @@ _DEFINE: Dict[str, str] = {
 
 # PATTERN lines per type (.cff L147-183), bodies verbatim (still containing $macros).
 _RAW_PATTERNS: Dict[str, List[str]] = {
-    # rings (.cff L147-150): any ring of size 3..6 (NOT aromatic-only).
+    # rings (.cff L147-150): any ring of size 4..7 (NOT aromatic-only).
     "rings": [
         "[R]~1~[R]~[R]~[R]1",
         "[R]~1~[R]~[R]~[R]~[R]1",

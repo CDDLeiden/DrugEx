@@ -345,6 +345,7 @@ class SchrodingerConformerGenerator(ConformerGenerator):
             rand=0xF00D,
             maxIsomers=self.max_isomers,
         )
+        written = 0
         with Chem.SDWriter(tmp_infile) as w:
             for i, smi in enumerate(smiles_list):
                 if smi is None:
@@ -363,6 +364,10 @@ class SchrodingerConformerGenerator(ConformerGenerator):
                     if iso is not None:
                         iso.SetProp("_Name", f"mol_{i}+{j}")
                         w.write(iso)
+                        written += 1
+
+        if written == 0:
+            return ""
 
         # run confgenx without mutating process cwd
         confgenx_cmd = [
@@ -372,10 +377,6 @@ class SchrodingerConformerGenerator(ConformerGenerator):
             "-m",
             str(self.max_conformers),
         ]
-        print("Running confgenx with command:", " ".join(confgenx_cmd))
-        subprocess.run(confgenx_cmd, cwd=out_dir, check=True, timeout=self.timeout)
-
-        # convert maegz file to sdf
         tmp_outfile = os.path.join(out_dir, "output_conformers.sdf")
         sdconvert_cmd = [
             f"{os.environ['SCHRODINGER']}/utilities/sdconvert",
@@ -384,28 +385,36 @@ class SchrodingerConformerGenerator(ConformerGenerator):
             "-osd",
             tmp_outfile,
         ]
-        subprocess.run(sdconvert_cmd, cwd=out_dir, check=True, timeout=self.timeout)
+        try:
+            print("Running confgenx with command:", " ".join(confgenx_cmd))
+            subprocess.run(confgenx_cmd, cwd=out_dir, check=True, timeout=self.timeout)
 
-        # read in sdf file, and add 0.01 to all coordinates
-        # this prevents issues with ROCS if all coordinates of a dimension are 0
-        # this happened with 8SKP of which the generated conformer is planar and had
-        # all z-coordinates as 0
-        suppl = Chem.SDMolSupplier(tmp_outfile, removeHs=False)
-        corrected_mols = []
-        for mol in suppl:
-            if mol is None or mol.GetNumConformers() == 0:
-                continue
-            conf = mol.GetConformer()
-            for atom in mol.GetAtoms():
-                pos = conf.GetAtomPosition(atom.GetIdx())
-                conf.SetAtomPosition(atom.GetIdx(), (pos.x, pos.y, pos.z + 0.01))
-            corrected_mols.append(mol)
+            # convert maegz file to sdf
+            subprocess.run(sdconvert_cmd, cwd=out_dir, check=True, timeout=self.timeout)
 
-        # write modified sdf file
-        with Chem.SDWriter(tmp_outfile) as w:
-            for mol in corrected_mols:
-                if mol is not None:
-                    w.write(mol)
+            # read in sdf file, and add 0.01 to all coordinates
+            # this prevents issues with ROCS if all coordinates of a dimension are 0
+            # this happened with 8SKP of which the generated conformer is planar and had
+            # all z-coordinates as 0
+            suppl = Chem.SDMolSupplier(tmp_outfile, removeHs=False)
+            corrected_mols = []
+            for mol in suppl:
+                if mol is None or mol.GetNumConformers() == 0:
+                    continue
+                conf = mol.GetConformer()
+                for atom in mol.GetAtoms():
+                    pos = conf.GetAtomPosition(atom.GetIdx())
+                    conf.SetAtomPosition(atom.GetIdx(), (pos.x, pos.y, pos.z + 0.01))
+                corrected_mols.append(mol)
+
+            # write modified sdf file
+            with Chem.SDWriter(tmp_outfile) as w:
+                for mol in corrected_mols:
+                    if mol is not None:
+                        w.write(mol)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as exc:
+            print(f"Warning: Schrodinger conformer generation failed: {exc}")
+            return ""
 
         return tmp_outfile
 

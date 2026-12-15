@@ -138,3 +138,62 @@ def molecule_time_limit(seconds):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
+
+
+def run_pool_map(
+    worker,
+    tasks,
+    *,
+    n_jobs: int,
+    initializer=None,
+    initargs: tuple = (),
+    show_progress: bool = False,
+    desc: str = "",
+    ctx=None,
+):
+    """Run ``worker`` over ``tasks`` in a bounded multiprocessing Pool.
+
+    Returns:
+        ("ok", results_list) on normal completion (or ("ok", []) if ``not tasks`` without spawning a Pool).
+        ("timeout", None) on ``multiprocessing.TimeoutError`` when ``score_timeout()`` fires
+            (caller MUST NOT fall back to serial scoring).
+        ("error", None) on any other ``Exception`` during Pool setup/execution
+            (caller may log a warning and fall back to serial scoring).
+    """
+    if not tasks:
+        return "ok", []
+
+    effective_jobs = max(1, int(n_jobs))
+    chunksize = max(1, len(tasks) // (effective_jobs * 4))
+    timeout = score_timeout()
+    if ctx is None:
+        ctx = pool_context()
+
+    try:
+        with ctx.Pool(effective_jobs, initializer=initializer, initargs=initargs) as pool:
+            if timeout is not None:
+                # map_async(...).get(timeout) bounds the batch even when
+                # show_progress=True (pool.imap has no timeout).
+                results = pool.map_async(
+                    worker, tasks, chunksize=chunksize
+                ).get(timeout=timeout)
+            elif show_progress:
+                try:
+                    from tqdm import tqdm
+
+                    results = list(
+                        tqdm(
+                            pool.imap(worker, tasks, chunksize=chunksize),
+                            total=len(tasks),
+                            desc=desc,
+                        )
+                    )
+                except ImportError:
+                    results = pool.map(worker, tasks, chunksize=chunksize)
+            else:
+                results = pool.map(worker, tasks, chunksize=chunksize)
+        return "ok", results
+    except mp.TimeoutError:
+        return "timeout", None
+    except Exception:
+        return "error", None

@@ -6,7 +6,7 @@ offering multi-conformer shape generation and good agreement with commercial too
 
 Prerequisites:
     - Fine-tuned model (run prepare_models.py first)
-    - CDPKit installed: pip install drugex[cdpkit]
+    - CDPKit installed: conda install -c conda-forge cdpkit
 
 References:
     CDPKit documentation: https://cdpkit.org/

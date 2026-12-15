@@ -335,7 +335,64 @@ class TestScorer(TestCase):
             qlogger.disabled = prev_disabled
             root_logger.handlers = prev_root_handlers
             root_logger.setLevel(prev_root_level)
-        
+
+    def test_enable_file_logger_disables_qsprpred_before_import(self):
+        from drugex.logs.utils import enable_file_logger
+
+        logger_dict = logging.Logger.manager.loggerDict
+        had_qsprpred = "qsprpred" in logger_dict
+        prev_qsprpred = logger_dict.get("qsprpred")
+        prev_q_disabled = None
+        prev_q_level = None
+        prev_q_handlers = None
+        if isinstance(prev_qsprpred, logging.Logger):
+            prev_q_disabled = prev_qsprpred.disabled
+            prev_q_level = prev_qsprpred.level
+            prev_q_handlers = list(prev_qsprpred.handlers)
+
+        root_logger = logging.getLogger()
+        prev_root_level = root_logger.level
+        prev_root_handlers = list(root_logger.handlers)
+        settings = None
+
+        logger_dict.pop("qsprpred", None)
+        self.assertNotIn("qsprpred", logger_dict)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    settings = enable_file_logger(
+                        tmpdir,
+                        "preimport.log",
+                        debug=False,
+                        disable_existing_loggers=False,
+                    )
+                    self.assertTrue(logging.getLogger("qsprpred").disabled)
+                finally:
+                    if settings is not None and settings.log is not None:
+                        for h in list(settings.log.handlers):
+                            h.close()
+                            settings.log.removeHandler(h)
+                    for h in list(root_logger.handlers):
+                        if h not in prev_root_handlers:
+                            h.close()
+                            root_logger.removeHandler(h)
+        finally:
+            root_logger.handlers = prev_root_handlers
+            root_logger.setLevel(prev_root_level)
+            if had_qsprpred and prev_qsprpred is not None:
+                logger_dict["qsprpred"] = prev_qsprpred
+                if (
+                    isinstance(prev_qsprpred, logging.Logger)
+                    and prev_q_disabled is not None
+                    and prev_q_level is not None
+                    and prev_q_handlers is not None
+                ):
+                    prev_qsprpred.disabled = prev_q_disabled
+                    prev_qsprpred.setLevel(prev_q_level)
+                    prev_qsprpred.handlers = prev_q_handlers
+            else:
+                logger_dict.pop("qsprpred", None)
+
 
 class TrainingTestCase(TestCase):
 
