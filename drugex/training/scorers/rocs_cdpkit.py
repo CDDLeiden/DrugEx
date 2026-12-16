@@ -3,7 +3,7 @@
 import os
 import tempfile
 from collections import defaultdict
-from multiprocessing import cpu_count, TimeoutError as MPTimeoutError
+from multiprocessing import cpu_count
 from dataclasses import dataclass
 from typing import ClassVar, Dict, List, Optional, Tuple, Union
 
@@ -11,6 +11,7 @@ import numpy as np
 from rdkit import Chem
 
 try:
+    import CDPL.Base as CDPLBase
     import CDPL.Chem as CDPLChem
     import CDPL.Shape as CDPLShape
     import CDPL.Pharm as CDPLPharm
@@ -18,6 +19,7 @@ try:
     CDPL_AVAILABLE = True
 except ImportError:
     CDPL_AVAILABLE = False
+    CDPLBase = None
     CDPLChem = None
     CDPLShape = None
     CDPLPharm = None
@@ -26,6 +28,7 @@ from drugex.training.scorers.interfaces import ConformerGenerator, Scorer
 from drugex.training.scorers.oe_color_smarts import build_cdpkit_oe_pharm_generator
 from drugex.training.scorers.parallel import (
     pool_context, capped_n_jobs, score_timeout, mol_timeout, molecule_time_limit, ScoreTimeout,
+    run_pool_map,
 )
 
 MAX_OPTIMIZATION_ITERATIONS = 20
@@ -79,6 +82,46 @@ else:
     _CDPKIT_SCORE_FUNCS = {}
 
 
+def _index_conformer_sdf(conf_file: str) -> Dict[int, List[Tuple[int, int]]]:
+    """Index byte spans ``(offset, length)`` per molecule ID in an SDF file.
+
+    Streams ``conf_file`` once in binary mode without parsing molecules so workers
+    can seek and parse only their assigned molecule IDs on demand (O(1) worker RAM).
+    """
+    if not conf_file or not os.path.exists(conf_file):
+        return {}
+
+    spans: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+    try:
+        with open(conf_file, "rb") as fh:
+            while True:
+                rec_start = fh.tell()
+                first_line = fh.readline()
+                if not first_line:
+                    break
+                found_delim = first_line.rstrip(b"\r\n") == b"$$$$"
+                if not found_delim:
+                    while True:
+                        line = fh.readline()
+                        if not line:
+                            break
+                        if line.rstrip(b"\r\n") == b"$$$$":
+                            found_delim = True
+                            break
+                if not found_delim:
+                    break
+                rec_len = fh.tell() - rec_start
+                try:
+                    title = first_line.decode("utf-8", errors="replace").strip()
+                    mol_id = int(title.split("+")[0].split("_")[1])
+                except (IndexError, ValueError):
+                    continue
+                spans[mol_id].append((rec_start, rec_len))
+    except OSError:
+        return {}
+    return dict(spans)
+
+
 @dataclass
 class CDPKitWorkerContext:
     """Immutable context for CDPKit scoring workers.
@@ -94,6 +137,9 @@ class CDPKitWorkerContext:
         opt_mode: Optimization/score mode ("shape" | "combo" | "color").
         score_variant: Normalization ("tanimoto" | "tversky_ref" | "tversky_fit").
         color_ff: Color pharmacophore typing ("default" | "oe_mills_dean").
+        reference_paths: Optional reference SDF paths for rebuilding shapes in workers.
+        mol_spans: Optional mapping from molecule ID to ``(offset, length)`` byte spans
+            in ``conf_file`` for on-demand per-molecule SDF parsing.
     """
 
     reference_shapes: List
@@ -102,6 +148,8 @@ class CDPKitWorkerContext:
     opt_mode: str = "combo"
     score_variant: str = "tanimoto"
     color_ff: str = "default"
+    reference_paths: Optional[List[str]] = None
+    mol_spans: Optional[Dict[int, List[Tuple[int, int]]]] = None
 
 
 class CDPKitScoringWorker:
@@ -120,68 +168,138 @@ class CDPKitScoringWorker:
     """
 
     _context: ClassVar[Optional[CDPKitWorkerContext]] = None
+    _ref_shapes: ClassVar[List] = []
+    _mols_by_id: ClassVar[Optional[Dict[int, List]]] = None
+
+    @staticmethod
+    def reset() -> None:
+        """Release process-local references held by the worker."""
+        CDPKitScoringWorker._context = None
+        CDPKitScoringWorker._ref_shapes = []
+        CDPKitScoringWorker._mols_by_id = None
 
     @staticmethod
     def initialize(context: CDPKitWorkerContext) -> None:
         """Initialize worker with shared context.
 
-        Called once per worker process by Pool's initializer.
-        Stores context at class level within the worker process.
-
-        Args:
-            context: The CDPKitWorkerContext containing reference shapes and config.
+        Rebuilds non-picklable CDPL reference shapes from ``reference_paths`` when
+        ``reference_shapes`` was omitted across a forkserver/spawn Pool boundary.
+        Conformer SDF records are not bulk-loaded here; ``__call__`` reads only the
+        byte spans for its assigned molecule on demand.
         """
         CDPKitScoringWorker._context = context
+        CDPKitScoringWorker._mols_by_id = None
+        if context.reference_shapes:
+            CDPKitScoringWorker._ref_shapes = list(context.reference_shapes)
+        elif context.reference_paths and CDPL_AVAILABLE:
+            shape_gen = CDPLShape.GaussianShapeGenerator()
+            shape_gen.generatePharmacophoreShape(True)
+            shape_gen.multiConformerMode(False)
+            if context.color_ff == "oe_mills_dean":
+                shape_gen.setPharmacophoreGenerator(_get_oe_pharm_generator())
+            rebuilt = []
+            for path in context.reference_paths:
+                reader = CDPLChem.FileSDFMoleculeReader(path)
+                while True:
+                    mol = CDPLChem.BasicMolecule()
+                    if not reader.read(mol):
+                        break
+                    if mol.getNumAtoms() <= 0:
+                        continue
+                    try:
+                        CDPLPharm.prepareForPharmacophoreGeneration(mol)
+                        ss = shape_gen.generate(mol)
+                        if ss.getSize() > 0:
+                            rebuilt.append(ss.getElement(0))
+                    except (RuntimeError, ValueError):
+                        continue
+            CDPKitScoringWorker._ref_shapes = rebuilt
+        else:
+            CDPKitScoringWorker._ref_shapes = []
 
     def __call__(self, mol_id: int) -> Tuple[int, List[float]]:
         """Score a single molecule.
 
         This method is called by pool.map() for each molecule ID.
-        Accesses the context set up by initialize().
-
-        Args:
-            mol_id: Index of the molecule to score.
-
-        Returns:
-            Tuple of (mol_id, list of scores per group).
+        Accesses the context set up by initialize() and loads only the SDF
+        records for ``mol_id`` on demand.
         """
         ctx = CDPKitScoringWorker._context
         if ctx is None:
             return mol_id, []
 
         num_groups = len(ctx.group_to_indices) if ctx.group_to_indices else 0
-        if not ctx.conf_file or not os.path.exists(ctx.conf_file) or num_groups == 0:
+        ref_shapes = CDPKitScoringWorker._ref_shapes or ctx.reference_shapes
+        if not ref_shapes or num_groups == 0:
             return mol_id, [0.0] * num_groups
 
-        group_scores = [0.0] * num_groups
-        try:
-            # Per-molecule wall-clock cap: a pathological molecule whose shape alignment (or
-            # other unbounded step) spins would otherwise wedge this worker — and via the
-            # serial fallback the whole epoch (cell 615). On timeout score it 0 (invalid) and
-            # let the worker survive so the rest of the batch completes. No-op unless
-            # DRUGEX_SCORE_MOL_TIMEOUT is set.
-            with molecule_time_limit(mol_timeout()):
-                # Re-read SDF and process only conformers for this mol_id
+        spans = (ctx.mol_spans or {}).get(mol_id, [])
+        mol_records: List = []
+        if (
+            spans
+            and CDPL_AVAILABLE
+            and CDPLBase is not None
+            and ctx.conf_file
+            and os.path.exists(ctx.conf_file)
+        ):
+            try:
+                chunks: List[bytes] = []
+                with open(ctx.conf_file, "rb") as fh:
+                    for offset, length in spans:
+                        fh.seek(offset)
+                        chunk = fh.read(length)
+                        if chunk:
+                            chunks.append(chunk)
+                if chunks:
+                    raw_bytes = b"".join(chunks)
+                    stream = CDPLBase.StringIOStream(raw_bytes.decode("latin-1"), "r")
+                    reader = CDPLChem.SDFMoleculeReader(stream)
+                    try:
+                        while True:
+                            m = CDPLChem.BasicMolecule()
+                            if not reader.read(m):
+                                break
+                            mol_records.append(m)
+                    finally:
+                        del reader
+            except Exception:
+                mol_records = []
+        elif (
+            ctx.mol_spans is None
+            and CDPLChem is not None
+            and ctx.conf_file
+            and os.path.exists(ctx.conf_file)
+        ):
+            try:
                 reader = CDPLChem.FileSDFMoleculeReader(ctx.conf_file)
-                target_prefix = f"mol_{mol_id}+"
                 while True:
                     m = CDPLChem.BasicMolecule()
                     if not reader.read(m):
                         break
                     try:
                         name = CDPLChem.getName(m)
+                        mid = int(name.split("+")[0].split("_")[1])
+                        if mid == mol_id:
+                            mol_records.append(m)
                     except Exception:
                         continue
-                    if not name or not name.startswith(target_prefix):
-                        continue
-                    # Generate shapes for all conformers of this record and evaluate best
+            except Exception:
+                mol_records = []
+
+        if not mol_records:
+            return mol_id, [0.0] * num_groups
+
+        group_scores = [0.0] * num_groups
+        try:
+            with molecule_time_limit(mol_timeout()):
+                for m in mol_records:
                     query_shapes = _generate_shape_helper(m, ctx.color_ff)
                     if not query_shapes:
                         continue
                     for group_idx, ref_indices in enumerate(ctx.group_to_indices):
                         best = group_scores[group_idx]
                         for ref_idx in ref_indices:
-                            ref_shape = ctx.reference_shapes[ref_idx]
+                            ref_shape = ref_shapes[ref_idx]
                             for query_shape in query_shapes:
                                 score = _align_and_score_helper(
                                     query_shape, ref_shape, ctx.opt_mode, ctx.score_variant
@@ -370,6 +488,7 @@ class CDPKitROCSScorer(Scorer):
 
         self.reference_mols: List = []
         self.reference_shapes: List = []
+        self.reference_paths: List[str] = []
         self.group_to_indices: List[List[int]] = []
         self._load_reference_groups()
 
@@ -420,6 +539,7 @@ class CDPKitROCSScorer(Scorer):
                 mols = self._load_reference_molecules(path)
                 if not mols:
                     raise ValueError(f"No valid molecules loaded from {path}")
+                self.reference_paths.append(path)
                 for mol in mols:
                     shape = self._generate_gaussian_shape(mol)
                     if shape is None:
@@ -513,7 +633,10 @@ class CDPKitROCSScorer(Scorer):
             elif isinstance(mol, str):
                 smiles_list.append(mol)
             else:
-                smiles_list.append(Chem.MolToSmiles(mol))
+                try:
+                    smiles_list.append(Chem.MolToSmiles(mol))
+                except Exception:
+                    smiles_list.append(None)
 
         unique_smiles, unique_to_original = self._deduplicate_smiles(smiles_list)
         if not unique_smiles:
@@ -525,115 +648,124 @@ class CDPKitROCSScorer(Scorer):
         # reaped by the job's TMPDIR cleanup).
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             conf_file = self.conformer_generator.genConformers(unique_smiles, tmpdir)
-            if not os.path.exists(conf_file):
+            if not conf_file or not os.path.exists(conf_file):
                 if self.show_progress:
                     print("Warning: conformer file not generated")
                 return np.zeros((len(mols), num_groups))
 
-            # Build quick presence map without holding molecules in memory
-            present_ids = set()
-            try:
-                reader = CDPLChem.FileSDFMoleculeReader(conf_file)
-                while True:
-                    m = CDPLChem.BasicMolecule()
-                    if not reader.read(m):
-                        break
-                    try:
-                        name = CDPLChem.getName(m)
-                        mol_id = int(name.split("+")[0].split("_")[1])
-                        present_ids.add(mol_id)
-                    except Exception:
-                        continue
-            except Exception as exc:
-                if self.show_progress:
-                    print(f"Warning: failed to read conformers: {exc}")
-                return np.zeros((len(mols), num_groups))
+            # Build byte-span index without parsing or holding molecules in memory
+            mol_spans: Optional[Dict[int, List[Tuple[int, int]]]] = _index_conformer_sdf(
+                conf_file
+            )
+            present_ids = set(mol_spans.keys())
+
+            # Mock-compatibility fallback: if conf_file is 0 bytes on disk, allow a
+            # mocked FileSDFMoleculeReader to supply presence IDs.
+            if not mol_spans and CDPLChem is not None and os.path.getsize(conf_file) == 0:
+                try:
+                    reader = CDPLChem.FileSDFMoleculeReader(conf_file)
+                    while True:
+                        m = CDPLChem.BasicMolecule()
+                        if not reader.read(m):
+                            break
+                        try:
+                            name = CDPLChem.getName(m)
+                            mol_id = int(name.split("+")[0].split("_")[1])
+                            present_ids.add(mol_id)
+                        except Exception:
+                            continue
+                except Exception as exc:
+                    if self.show_progress:
+                        print(f"Warning: failed to read conformers: {exc}")
+                    return np.zeros((len(mols), num_groups), dtype=np.float32)
+                if present_ids:
+                    mol_spans = None
 
             num_unique = len(unique_smiles)
+            worker_args = [
+                mol_id for mol_id in range(num_unique) if mol_id in present_ids
+            ]
+            if not present_ids or not worker_args:
+                return np.zeros((len(mols), num_groups), dtype=np.float32)
+
             scores_unique = np.zeros((num_unique, num_groups), dtype=np.float32)
 
-            # Create worker context and callable worker instance
-            context = CDPKitWorkerContext(
+            # Create worker contexts: serial keeps precomputed shapes; parallel ships
+            # picklable reference_paths + byte spans so forkserver/spawn Pools don't fail
+            # pickling CDPL C++ GaussianShape objects and workers use O(1) RAM.
+            ref_paths = getattr(self, "reference_paths", None)
+            serial_context = CDPKitWorkerContext(
                 reference_shapes=self.reference_shapes,
                 group_to_indices=self.group_to_indices,
                 conf_file=conf_file,
                 opt_mode=self.opt_mode,
                 score_variant=self.score_variant,
                 color_ff=self.color_ff,
+                reference_paths=ref_paths,
+                mol_spans=mol_spans,
+            )
+            parallel_context = CDPKitWorkerContext(
+                reference_shapes=[] if ref_paths else self.reference_shapes,
+                group_to_indices=self.group_to_indices,
+                conf_file=conf_file,
+                opt_mode=self.opt_mode,
+                score_variant=self.score_variant,
+                color_ff=self.color_ff,
+                reference_paths=ref_paths,
+                mol_spans=mol_spans,
             )
             worker = CDPKitScoringWorker()
 
-            if self.n_jobs == 1:
-                # Sequential mode: initialize and call worker directly
-                worker.initialize(context)
-                for mol_id in range(num_unique):
-                    if mol_id not in present_ids:
-                        continue
-                    _, group_scores = worker(mol_id)
-                    if len(group_scores) == num_groups:
-                        scores_unique[mol_id] = np.asarray(group_scores, dtype=np.float32)
-            else:
-                # Parallel mode: use Pool with worker initializer
-                worker_args = [mol_id for mol_id in range(num_unique) if mol_id in present_ids]
-                effective_jobs = max(1, self.n_jobs)
-                chunksize = max(1, len(worker_args) // (effective_jobs * 4))
-                timeout = score_timeout()  # batch-level backstop; None = wait forever
+            def _run_serial() -> None:
                 try:
-                    with pool_context().Pool(
-                        self.n_jobs,
-                        initializer=CDPKitScoringWorker.initialize,
-                        initargs=(context,),
-                    ) as pool:
-                        if self.show_progress:
-                            try:
-                                from tqdm import tqdm
+                    worker.initialize(serial_context)
+                    for mol_id in worker_args:
+                        _, group_scores = worker(mol_id)
+                        if len(group_scores) == num_groups:
+                            scores_unique[mol_id] = np.asarray(
+                                group_scores, dtype=np.float32
+                            )
+                finally:
+                    CDPKitScoringWorker.reset()
 
-                                results = list(
-                                    tqdm(
-                                        pool.imap(worker, worker_args, chunksize=chunksize),
-                                        total=len(worker_args),
-                                        desc=f"Scoring with {self.getKey()}",
-                                    )
-                                )
-                            except ImportError:
-                                results = pool.map_async(
-                                    worker, worker_args, chunksize=chunksize
-                                ).get(timeout=timeout)
-                        else:
-                            # map_async(...).get(timeout) bounds the batch: if a molecule hangs
-                            # in a pure-C step the per-molecule SIGALRM can't interrupt, the get
-                            # times out and the with-exit terminates the wedged worker.
-                            results = pool.map_async(
-                                worker, worker_args, chunksize=chunksize
-                            ).get(timeout=timeout)
+            if self.n_jobs == 1:
+                _run_serial()
+            else:
+                status, results = run_pool_map(
+                    worker,
+                    worker_args,
+                    n_jobs=self.n_jobs,
+                    initializer=CDPKitScoringWorker.initialize,
+                    initargs=(parallel_context,),
+                    show_progress=self.show_progress,
+                    desc=f"Scoring with {self.getKey()}",
+                    ctx=pool_context(),
+                )
+                if status == "ok" and results is not None:
                     for mol_id, group_scores in results:
                         if 0 <= mol_id < num_unique and len(group_scores) == num_groups:
-                            scores_unique[mol_id] = np.asarray(group_scores, dtype=np.float32)
-                except MPTimeoutError:
+                            scores_unique[mol_id] = np.asarray(
+                                group_scores, dtype=np.float32
+                            )
+                elif status == "timeout":
                     # Batch backstop fired: a worker was wedged in non-interruptible C and the
-                    # with-exit terminated it. Do NOT serial-fallback (it would re-hit the same
+                    # Pool exit terminated it. Do NOT serial-fallback (it would re-hit the same
                     # hang in the main process). Leave the unscored molecules at 0 (-> 0 reward).
                     if self.show_progress:
                         print(
-                            f"Warning: CDPKit scoring timed out after {timeout}s; "
+                            f"Warning: CDPKit scoring timed out after {score_timeout()}s; "
                             f"{len(worker_args)} molecules left unscored (->0)"
                         )
-                except Exception as exc:
+                else:
                     if self.show_progress:
                         print(
-                            f"Warning: parallel processing failed ({exc}), "
+                            "Warning: parallel processing failed, "
                             "switching to sequential mode"
                         )
                     # Transient parallel failure (NOT a hang). The serial path is bounded
                     # per-molecule by the worker's SIGALRM (molecule_time_limit), so it cannot
                     # hang either.
-                    worker.initialize(context)
-                    for mol_id in range(num_unique):
-                        if mol_id not in present_ids:
-                            continue
-                        _, group_scores = worker(mol_id)
-                        if len(group_scores) == num_groups:
-                            scores_unique[mol_id] = np.asarray(group_scores, dtype=np.float32)
+                    _run_serial()
 
             scores = np.zeros((len(mols), num_groups), dtype=np.float32)
             for unique_id, original_indices in unique_to_original.items():

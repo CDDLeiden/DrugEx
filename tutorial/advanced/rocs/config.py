@@ -21,7 +21,7 @@ from drugex.training.scorers.rocs_rdkit import RDKitROCSScorer
 # Default Paths
 # ============================================================================
 
-ROOT = Path.cwd()
+ROOT = Path(__file__).resolve().parent
 CCR2_SDF = ROOT / 'rocs_rl_ccr/rdkit_cdpkit/CCR2_reference_ligands.sdf'
 MODEL_DIR = ROOT / 'demo_out/models'
 OUTPUT_DIR = ROOT / 'rl_runs_demo/rdkit_rl'

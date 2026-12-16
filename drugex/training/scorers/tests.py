@@ -42,8 +42,14 @@ from unittest import mock
 
 import numpy as np
 
+import rdkit
 from rdkit import Chem  # FIRST (before any CDPL import -> safe library load order)
 from rdkit.Chem import AllChem
+
+try:
+    _RDKIT_VERSION = tuple(int(p) for p in rdkit.__version__.split(".")[:2])
+except (AttributeError, ValueError):
+    _RDKIT_VERSION = (0, 0)
 
 # --------------------------------------------------------------------------------------
 # Availability guards (deduped from the merged modules; supersets of what each needed)
@@ -104,6 +110,7 @@ from drugex.training.scorers.parallel import (
     molecule_time_limit, ScoreTimeout,
 )
 import drugex.training.scorers.rocs_cdpkit as rc
+import drugex.training.scorers.rocs_rdkit as rr
 
 # --------------------------------------------------------------------------------------
 # Shared constants (were byte-identical across the merged modules)
@@ -240,16 +247,18 @@ class ColorOptimizationModes(unittest.TestCase):
 
 def _cdpkit_pharm_shape_modes(rdkit_mol):
     """Build a CDPKit pharmacophore (colored) Gaussian shape from an RDKit mol w/ a conformer."""
-    import tempfile
-
-    sdf = tempfile.mktemp(suffix=".sdf")
-    w = Chem.SDWriter(sdf)
-    w.write(rdkit_mol)
-    w.close()
-    reader = _CDPLChem.FileSDFMoleculeReader(sdf)
-    cm = _CDPLChem.BasicMolecule()
-    reader.read(cm)
-    os.unlink(sdf)
+    with tempfile.NamedTemporaryFile(suffix=".sdf", delete=False) as tmp:
+        sdf = tmp.name
+    try:
+        w = Chem.SDWriter(sdf)
+        w.write(rdkit_mol)
+        w.close()
+        reader = _CDPLChem.FileSDFMoleculeReader(sdf)
+        cm = _CDPLChem.BasicMolecule()
+        reader.read(cm)
+    finally:
+        if os.path.exists(sdf):
+            os.unlink(sdf)
     _CDPLPharm.prepareForPharmacophoreGeneration(cm)
     gen = _CDPLShape.GaussianShapeGenerator()
     gen.generatePharmacophoreShape(True)
@@ -938,6 +947,10 @@ _N_POSES = 8
 
 
 @unittest.skipUnless(_RDSHAPEALIGN, "rdShapeAlign not available")
+@unittest.skipUnless(
+    _RDKIT_VERSION[:2] == (2025, 9),
+    "rdkit/rdkit#8513 raw AlignMol pose spread >0.05 applies specifically to RDKit 2025.09.x",
+)
 class RawAlignMolIsPoseDependent(unittest.TestCase):
     """Sentinel: the unguarded rdShapeAlign call is pose-dependent (issue #8513).
 
@@ -1097,7 +1110,8 @@ class CrossBackendProtonationConsistency(unittest.TestCase):
 
     def test_all_available_backends_agree_on_dominant_charge(self):
         backends = (["RDKit"] if _DIMORPHITE else []) + (["CDPKit"] if _CDPKIT else []) + (["OpenEye"] if _OE_QUACPAC else [])
-        self.assertGreaterEqual(len(backends), 2, "need >=2 backends to compare")
+        if len(backends) < 2:
+            self.skipTest("need >=2 backends to compare")
         for smi, expected in CASES:
             charges = {b: self._charge(b, smi) for b in backends}
             for b, q in charges.items():
@@ -1299,14 +1313,18 @@ enrichment. ALL THREE backends now support it:
 
 def _cdpkit_pharm_shape_tversky(rdkit_mol):
     """Build a colored CDPKit Gaussian shape from an RDKit mol w/ a conformer."""
-    import tempfile
-
-    sdf = tempfile.mktemp(suffix=".sdf")
-    w = Chem.SDWriter(sdf); w.write(rdkit_mol); w.close()
-    reader = _CDPLChem.FileSDFMoleculeReader(sdf)
-    cm = _CDPLChem.BasicMolecule()
-    reader.read(cm)
-    os.unlink(sdf)
+    with tempfile.NamedTemporaryFile(suffix=".sdf", delete=False) as tmp:
+        sdf = tmp.name
+    try:
+        w = Chem.SDWriter(sdf)
+        w.write(rdkit_mol)
+        w.close()
+        reader = _CDPLChem.FileSDFMoleculeReader(sdf)
+        cm = _CDPLChem.BasicMolecule()
+        reader.read(cm)
+    finally:
+        if os.path.exists(sdf):
+            os.unlink(sdf)
     _CDPLPharm.prepareForPharmacophoreGeneration(cm)
     gen = _CDPLShape.GaussianShapeGenerator()
     gen.generatePharmacophoreShape(True)
@@ -1515,13 +1533,16 @@ class OpenEyeTversky(unittest.TestCase):
         cg = RDKitConformerGenerator(max_conformers=3, max_isomers=1)
         s = OpenEyeROCSScorer(cg, references={"ref": _REF_SDF}, optimization_mode="combo",
                               binary_path=_ROCS_BIN, show_progress=False)
-        tsv = tempfile.mktemp(suffix=".tsv")
-        with open(tsv, "w") as f:  # mol_0: a NaN conformer FIRST, then a good one
+        with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False) as f:
+            tsv = f.name
             f.write("Name\tTanimotoCombo\n")
             f.write("mol_0+0\t\n")          # blank -> NaN
             f.write("mol_0+1\t1.234\n")
-        scores = s._parse_results(tsv)
-        os.unlink(tsv)
+        try:
+            scores = s._parse_results(tsv)
+        finally:
+            if os.path.exists(tsv):
+                os.unlink(tsv)
         self.assertIn(0, scores)
         self.assertAlmostEqual(scores[0], 1.234, places=3)  # not NaN, not 0
 
@@ -1571,6 +1592,7 @@ class ConformerCaps(unittest.TestCase):
         params = g._create_fresh_etkdg()
         self.assertEqual(params.timeout, 7)
 
+    @unittest.skipIf(not cg.CDPL_AVAILABLE, "CDPKit not available")
     def test_cdpkit_default_timeout_is_bounded(self):
         # was 3600s (1 HOUR per molecule!) -> CDPKit/supermol/eps0.3 ran ~31 min/epoch.
         # Bound it like RDKit so a pathological molecule can't dominate an epoch (audit 2026-06-24).
@@ -1817,7 +1839,9 @@ Run: OE_LICENSE=... DRUGEX_SCORE_MOL_TIMEOUT=2 \
 
 # Renamed from the original module-level ``CDPL`` / ``REF`` (too generic for a shared module).
 _SCORE_TIMEOUT_CDPL = getattr(rc, "CDPL_AVAILABLE", False)
-_SCORE_TIMEOUT_REF = "tutorial/advanced/rocs/rocs_rl_ccr/rdkit_cdpkit/supermol_123.sdf"
+_SCORE_TIMEOUT_REF = os.path.join(
+    _REPO_ROOT, "tutorial/advanced/rocs/rocs_rl_ccr/rdkit_cdpkit/supermol_123.sdf"
+)
 
 
 class ScoreTimeoutIntegration(unittest.TestCase):
@@ -1849,6 +1873,622 @@ class ScoreTimeoutIntegration(unittest.TestCase):
         self.assertLess(elapsed, 10, f"scoring not bounded: {elapsed:.1f}s (per-molecule timeout failed)")
         # the hung molecule must be scored 0 (invalid), not crash the batch
         self.assertEqual(float(out[0][0]), 0.0)
+
+
+class ShapeMatchingAuditRegressions(unittest.TestCase):
+    """Regression tests for shape-matching audit findings (C1-C3, M1-M8, M11)."""
+
+    def test_tversky_nonfinite_inputs_return_zero(self):
+        self.assertEqual(rr._tversky_from_tanimoto(float("nan"), 1.0, 1.0, 0.95, 0.05), 0.0)
+        self.assertEqual(rr._tversky_from_tanimoto(0.5, float("nan"), 1.0, 0.95, 0.05), 0.0)
+        self.assertEqual(rr._tversky_from_tanimoto(0.5, 1.0, float("nan"), 0.95, 0.05), 0.0)
+        self.assertEqual(rr._tversky_from_tanimoto(float("inf"), 1.0, 1.0, 0.95, 0.05), 0.0)
+
+    def test_forkserver_falls_back_when_main_is_stdin(self):
+        import sys
+
+        main_mod = sys.modules["__main__"]
+        had_file = hasattr(main_mod, "__file__")
+        old_file = getattr(main_mod, "__file__", None)
+        try:
+            main_mod.__file__ = "<stdin>"
+            with mock.patch.dict(os.environ, {"DRUGEX_MP_CONTEXT": "forkserver"}):
+                ctx = pool_context(default="fork")
+                self.assertEqual(ctx.get_start_method(), "fork")
+        finally:
+            if had_file:
+                main_mod.__file__ = old_file
+            else:
+                delattr(main_mod, "__file__")
+
+    def test_rdkit_serial_path_enforces_mol_timeout(self):
+        import signal
+
+        if not hasattr(signal, "SIGALRM"):
+            self.skipTest("SIGALRM unavailable on this platform")
+
+        def _hang(*a, **k):
+            time.sleep(10)
+            return 0.5
+
+        with mock.patch.dict(os.environ, {"DRUGEX_SCORE_MOL_TIMEOUT": "1"}):
+            with mock.patch.object(rr, "_score_single_reference", _hang):
+                sc = rr.RDKitROCSScorer(
+                    conformer_generator=cg.RDKitConformerGenerator(
+                        max_conformers=1, max_isomers=1, show_progress=False
+                    ),
+                    references=_REF_SDF,
+                    show_progress=False,
+                    n_jobs=1,
+                )
+                t0 = time.time()
+                out = sc.getScores(["CCO"])
+                elapsed = time.time() - t0
+        self.assertLess(elapsed, 5.0, f"serial RDKit scoring hung {elapsed:.1f}s")
+        self.assertEqual(float(out[0, 0]), 0.0)
+
+    def test_rdkit_parallel_path_enforces_score_timeout(self):
+        from multiprocessing import TimeoutError as MPTimeoutError
+
+        seen_timeout = []
+
+        class _FakeAsyncResult:
+            def get(self, timeout=None):
+                seen_timeout.append(timeout)
+                raise MPTimeoutError("batch timed out")
+
+        class _FakePool:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def map_async(self, *a, **k):
+                return _FakeAsyncResult()
+
+            def imap(self, *a, **k):
+                raise AssertionError("pool.imap bypasses score_timeout")
+
+            def map(self, *a, **k):
+                raise AssertionError("pool.map bypasses score_timeout")
+
+        class _FakeCtx:
+            def Pool(self, *a, **k):
+                return _FakePool(*a, **k)
+
+        sc = rr.RDKitROCSScorer(
+            conformer_generator=cg.RDKitConformerGenerator(
+                max_conformers=1, max_isomers=1, show_progress=False
+            ),
+            references=_REF_SDF,
+            show_progress=True,
+            n_jobs=2,
+        )
+        with mock.patch.dict(os.environ, {"DRUGEX_SCORE_TIMEOUT": "0.5"}):
+            with mock.patch.object(rr, "pool_context", return_value=_FakeCtx()):
+                with mock.patch.object(
+                    sc, "_score_sequential", side_effect=AssertionError("must not serial-fallback on timeout")
+                ):
+                    out = sc.getScores(["CCO", "CCC"])
+        self.assertEqual(seen_timeout, [0.5])
+        self.assertEqual(out.shape, (2, 1))
+        self.assertTrue(np.all(out == 0.0))
+
+    def test_color_ff_reannotates_without_mutating_caller_mols(self):
+        ref = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1O"))
+        AllChem.EmbedMolecule(ref, randomSeed=11)
+        qry = Chem.AddHs(Chem.MolFromSmiles("CCCCCCCC"))
+        AllChem.EmbedMolecule(qry, randomSeed=12)
+
+        ref_stale = Chem.Mol(ref)
+        ref_stale.SetProp("PUBCHEM_PHARMACOPHORE_FEATURES", "1\n1 1 donor\n")
+        qry_clean = Chem.Mol(qry)
+
+        score_clean = rr._score_single_reference(
+            Chem.Mol(qry), Chem.Mol(ref), "TanimotoCombo", True, color_ff="oe_mills_dean"
+        )
+        score_stale = rr._score_single_reference(
+            qry_clean, ref_stale, "TanimotoCombo", True, color_ff="oe_mills_dean"
+        )
+        self.assertAlmostEqual(score_stale, score_clean, places=6)
+        self.assertFalse(qry_clean.HasProp("PUBCHEM_PHARMACOPHORE_FEATURES"))
+        self.assertEqual(ref_stale.GetProp("PUBCHEM_PHARMACOPHORE_FEATURES"), "1\n1 1 donor\n")
+
+    def test_rdkit_multigroup_getKey_distinguishes_score_type(self):
+        gen = cg.RDKitConformerGenerator(max_conformers=1, max_isomers=1, show_progress=False)
+        s_combo = rr.RDKitROCSScorer(gen, {"A": _REF_SDF}, score_type="TanimotoCombo", show_progress=False, n_jobs=1)
+        s_shape = rr.RDKitROCSScorer(gen, {"A": _REF_SDF}, score_type="shape", show_progress=False, n_jobs=1)
+        s_color = rr.RDKitROCSScorer(gen, {"A": _REF_SDF}, score_type="color", show_progress=False, n_jobs=1)
+        self.assertEqual(s_combo.getKey(), ["RDKit_A"])
+        self.assertNotEqual(s_shape.getKey(), s_combo.getKey())
+        self.assertNotEqual(s_color.getKey(), s_combo.getKey())
+        self.assertNotEqual(s_shape.getKey(), s_color.getKey())
+
+    def test_schrodinger_preserves_input_indices_specified_stereo_and_cwd(self):
+        import subprocess
+
+        chiral = "C[C@H](F)[C@H](Cl)[C@H](Br)O"
+        captured = {}
+        orig_cwd = os.getcwd()
+
+        def _fake_run_error(cmd, *a, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            in_sdf = cmd[1]
+            suppl = Chem.SDMolSupplier(in_sdf, removeHs=False)
+            captured["mols"] = [m for m in suppl if m is not None]
+            raise subprocess.CalledProcessError(1, cmd)
+
+        def _fake_run_timeout(cmd, *a, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, timeout=1.0)
+
+        with mock.patch.dict(os.environ, {"SCHRODINGER": "/fake/schrodinger"}):
+            gen = cg.SchrodingerConformerGenerator(max_conformers=2, max_isomers=4)
+
+            # Case A: CalledProcessError degrades cleanly to "" without mutating cwd
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with mock.patch.object(subprocess, "run", side_effect=_fake_run_error):
+                    out = gen.genConformers(["INVALID_SMILES", chiral], tmpdir)
+            self.assertEqual(out, "")
+            self.assertEqual(os.getcwd(), orig_cwd)
+            self.assertEqual(
+                len(captured["mols"]),
+                1,
+                "specified stereocenters must not be re-enumerated",
+            )
+            self.assertEqual(captured["mols"][0].GetProp("_Name"), "mol_1+0")
+            self.assertIn("timeout", captured["kwargs"])
+
+            # Case B: TimeoutExpired degrades cleanly to "" and scores as zeros in RDKitROCSScorer
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with mock.patch.object(subprocess, "run", side_effect=_fake_run_timeout):
+                    out_timeout = gen.genConformers([chiral], tmpdir)
+                    self.assertEqual(out_timeout, "")
+                    self.assertEqual(os.getcwd(), orig_cwd)
+                    sc = rr.RDKitROCSScorer(gen, _REF_SDF, show_progress=False, n_jobs=1)
+                    scores = sc.getScores([chiral])
+            self.assertEqual(os.getcwd(), orig_cwd)
+            np.testing.assert_array_equal(scores, np.zeros((1, 1)))
+
+            # Case C: 0 valid molecules returns "" without invoking subprocess.run
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with mock.patch.object(subprocess, "run") as mock_run:
+                    out_empty = gen.genConformers(["INVALID_SMILES", None], tmpdir)
+            self.assertEqual(out_empty, "")
+            mock_run.assert_not_called()
+
+    def test_openeye_empty_batch_getKey_parse_and_failure_resilience(self):
+        from drugex.training.scorers.rocs_openeye import OpenEyeROCSScorer
+
+        def _bare_oe(**attrs):
+            sc = OpenEyeROCSScorer.__new__(OpenEyeROCSScorer)
+            sc.queries = attrs.get("queries", {"A": ["a.sq"], "B": ["b.sq"]})
+            sc.score_variant = attrs.get("score_variant", "tanimoto")
+            sc.shape_only = attrs.get("shape_only", False)
+            sc.score_type = attrs.get("score_type", "TanimotoCombo")
+            sc._score_column = "TanimotoCombo"
+            sc.show_progress = False
+            return sc
+
+        sc_combo = _bare_oe()
+        sc_shape = _bare_oe(shape_only=True)
+        sc_color = _bare_oe(score_type="ColorTanimoto")
+        self.assertEqual(sc_combo.getKey(), ["ROCS_A", "ROCS_B"])
+        self.assertNotEqual(sc_shape.getKey(), sc_combo.getKey())
+        self.assertNotEqual(sc_color.getKey(), sc_combo.getKey())
+
+        empty = sc_combo.getScores([])
+        self.assertEqual(empty.shape, (0, 2))
+
+        with mock.patch.object(sc_combo, "_execute_rocs", side_effect=RuntimeError("rocs boom")):
+            self.assertEqual(sc_combo._score_single_query("fake.oeb", "a.sq"), {})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rpt = os.path.join(tmpdir, "rocs.tsv")
+            with open(rpt, "w") as f:
+                f.write("Name\tTanimotoCombo\nmol_bad+1\t0.9\nmol_0+0\t0.75\n")
+            parsed = sc_combo._parse_results(rpt)
+        self.assertEqual(parsed, {0: 0.75})
+
+    def test_cdpkit_context_picklable_and_progress_enforces_timeout(self):
+        import pickle
+        from multiprocessing import TimeoutError as MPTimeoutError
+
+        ctx = rc.CDPKitWorkerContext(
+            reference_shapes=[],
+            group_to_indices=[[0]],
+            conf_file="/tmp/fake.sdf",
+            reference_paths=[_REF_SDF],
+        )
+        restored = pickle.loads(pickle.dumps(ctx))
+        self.assertEqual(restored.reference_paths, [_REF_SDF])
+
+        # Verify show_progress=True uses timeout-bounded map_async when score_timeout is set
+        sc = rc.CDPKitROCSScorer.__new__(rc.CDPKitROCSScorer)
+        sc.group_to_indices = [[0]]
+        sc.group_names = ["A"]
+        sc.reference_shapes = []
+        sc.reference_paths = [_REF_SDF]
+        sc.opt_mode = "combo"
+        sc.score_variant = "tanimoto"
+        sc.color_ff = "default"
+        sc.show_progress = True
+        sc.n_jobs = 2
+        sc._is_supermol = True
+
+        seen_timeout = []
+
+        class _FakeAsync:
+            def get(self, timeout=None):
+                seen_timeout.append(timeout)
+                raise MPTimeoutError("timed out")
+
+        class _FakePool:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def map_async(self, *a, **k):
+                return _FakeAsync()
+
+            def imap(self, *a, **k):
+                raise AssertionError("pool.imap must not bypass score_timeout")
+
+        class _FakeCtx:
+            def Pool(self, *a, **k):
+                return _FakePool()
+
+        class _DummyGen:
+            def genConformers(self, smis, tmpdir):
+                p = os.path.join(tmpdir, "c.sdf")
+                with open(p, "w") as f:
+                    f.write("")
+                return p
+
+        sc.conformer_generator = _DummyGen()
+
+        class _FakeReader:
+            def __init__(self, path):
+                self._done = False
+
+            def read(self, mol):
+                if self._done:
+                    return False
+                self._done = True
+                return True
+
+        fake_cdpl_chem = mock.MagicMock()
+        fake_cdpl_chem.FileSDFMoleculeReader = _FakeReader
+        fake_cdpl_chem.BasicMolecule = mock.MagicMock
+        fake_cdpl_chem.getName = mock.MagicMock(return_value="mol_0+0")
+
+        with mock.patch.dict(os.environ, {"DRUGEX_SCORE_TIMEOUT": "0.5"}):
+            with mock.patch.object(rc, "CDPLChem", fake_cdpl_chem, create=True):
+                with mock.patch.object(rc, "pool_context", return_value=_FakeCtx()):
+                    out = sc.getScores(["CCO"])
+        self.assertEqual(seen_timeout, [0.5])
+        self.assertEqual(out.shape, (1, 1))
+        self.assertEqual(float(out[0, 0]), 0.0)
+
+    def test_rdkit_multiprocessing_empty_invalids_and_tversky_fit(self):
+        gen = cg.RDKitConformerGenerator(
+            max_conformers=2, max_isomers=1, show_progress=False
+        )
+        sc_serial = rr.RDKitROCSScorer(
+            gen, _REF_SDF, show_progress=False, n_jobs=1
+        )
+        sc_par = rr.RDKitROCSScorer(
+            gen, _REF_SDF, show_progress=False, n_jobs=2
+        )
+        self.assertEqual(sc_serial.getScores([]).shape, (0, 1))
+        inv = sc_serial.getScores(["INVALID", None])
+        self.assertEqual(inv.shape, (2, 1))
+        self.assertTrue(np.all(inv == 0.0))
+
+        batch = ["CCO", "c1ccccc1", "INVALID", None]
+        s_par = sc_par.getScores(batch)
+        self.assertEqual(s_par.shape, (4, 1))
+        self.assertGreater(float(s_par[0, 0]), 0.0)
+        self.assertGreater(float(s_par[1, 0]), 0.0)
+        self.assertEqual(float(s_par[2, 0]), 0.0)
+        self.assertEqual(float(s_par[3, 0]), 0.0)
+
+        sc_fit = rr.RDKitROCSScorer(
+            gen, _REF_SDF, score_variant="tversky_fit", show_progress=False, n_jobs=1
+        )
+        s_fit = sc_fit.getScores(["c1ccccc1"])
+        self.assertEqual(s_fit.shape, (1, 1))
+        self.assertGreater(float(s_fit[0, 0]), 0.0)
+        self.assertLessEqual(float(s_fit[0, 0]), 2.0)
+
+    def test_canonicalize_conformer_preserves_3d_chirality(self):
+        mol = Chem.AddHs(Chem.MolFromSmiles("C[C@H](O)CC"))
+        AllChem.EmbedMolecule(mol, randomSeed=2)
+        Chem.AssignStereochemistryFrom3D(mol)
+        orig_cip = [
+            (a.GetIdx(), a.GetProp("_CIPCode"))
+            for a in mol.GetAtoms()
+            if a.HasProp("_CIPCode")
+        ]
+        self.assertTrue(orig_cip)
+        for s in range(8):
+            posed = _random_rigid_transform(mol, s)
+            rr._canonicalize_conformer_inplace(posed, -1)
+            Chem.AssignStereochemistryFrom3D(posed)
+            posed_cip = [
+                (a.GetIdx(), a.GetProp("_CIPCode"))
+                for a in posed.GetAtoms()
+                if a.HasProp("_CIPCode")
+            ]
+            self.assertEqual(
+                posed_cip,
+                orig_cip,
+                f"pose {s} inverted 3D chirality after canonicalization",
+            )
+
+    def test_default_mode_clears_foreign_pubchem_features_and_matches_forkserver(self):
+        phenol = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1O"))
+        AllChem.EmbedMolecule(phenol, randomSeed=11)
+        gen = cg.RDKitConformerGenerator(
+            max_conformers=1, max_isomers=1, show_progress=False
+        )
+        clean = float(
+            rr.RDKitROCSScorer(
+                gen,
+                Chem.Mol(phenol),
+                score_type="color",
+                use_colors=True,
+                show_progress=False,
+                n_jobs=1,
+            ).getScores(["c1ccccc1O"])[0, 0]
+        )
+        self.assertGreater(clean, 0.8)
+
+        ref_foreign = Chem.Mol(phenol)
+        ref_foreign.SetProp("PUBCHEM_PHARMACOPHORE_FEATURES", "1\n1 1 rings\n")
+
+        s_serial = float(
+            rr.RDKitROCSScorer(
+                gen,
+                ref_foreign,
+                score_type="color",
+                use_colors=True,
+                inject_color=False,
+                color_ff="default",
+                show_progress=False,
+                n_jobs=1,
+            ).getScores(["c1ccccc1O"])[0, 0]
+        )
+        with mock.patch.dict(os.environ, {"DRUGEX_MP_CONTEXT": "forkserver"}):
+            s_par = float(
+                rr.RDKitROCSScorer(
+                    gen,
+                    ref_foreign,
+                    score_type="color",
+                    use_colors=True,
+                    inject_color=False,
+                    color_ff="default",
+                    show_progress=False,
+                    n_jobs=2,
+                ).getScores(["c1ccccc1O"])[0, 0]
+            )
+        self.assertAlmostEqual(s_serial, clean, places=3)
+        self.assertAlmostEqual(s_par, clean, places=3)
+        self.assertEqual(
+            ref_foreign.GetProp("PUBCHEM_PHARMACOPHORE_FEATURES"),
+            "1\n1 1 rings\n",
+        )
+
+    def test_zero_feature_molecule_writes_zero_header_without_5pattern_collision(self):
+        cyc = Chem.AddHs(Chem.MolFromSmiles("C1CC1"))
+        AllChem.EmbedMolecule(cyc, randomSeed=3)
+        eth = Chem.AddHs(Chem.MolFromSmiles("CCN"))
+        AllChem.EmbedMolecule(eth, randomSeed=4)
+
+        score = rr._score_single_reference(
+            cyc, eth, "color", True, color_ff="oe_mills_dean"
+        )
+        self.assertEqual(score, 0.0)
+
+        annotated = rr._annotate_color_features(Chem.Mol(cyc), color_ff="oe_mills_dean")
+        self.assertTrue(annotated.HasProp("PUBCHEM_PHARMACOPHORE_FEATURES"))
+        self.assertEqual(annotated.GetProp("PUBCHEM_PHARMACOPHORE_FEATURES"), "0\n")
+
+    def test_rdkit_getKey_distinguishes_use_colors_false_and_fdef(self):
+        gen = cg.RDKitConformerGenerator(
+            max_conformers=1, max_isomers=1, show_progress=False
+        )
+        ref = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1O"))
+        AllChem.EmbedMolecule(ref, randomSeed=11)
+
+        s_default = rr.RDKitROCSScorer(
+            gen,
+            Chem.Mol(ref),
+            use_colors=True,
+            color_ff="default",
+            show_progress=False,
+            n_jobs=1,
+        )
+        s_nocolor = rr.RDKitROCSScorer(
+            gen,
+            Chem.Mol(ref),
+            use_colors=False,
+            color_ff="default",
+            show_progress=False,
+            n_jobs=1,
+        )
+        s_fdef = rr.RDKitROCSScorer(
+            gen,
+            Chem.Mol(ref),
+            use_colors=True,
+            color_ff="fdef",
+            show_progress=False,
+            n_jobs=1,
+        )
+        s_oe = rr.RDKitROCSScorer(
+            gen,
+            Chem.Mol(ref),
+            use_colors=True,
+            color_ff="oe_mills_dean",
+            show_progress=False,
+            n_jobs=1,
+        )
+
+        self.assertEqual(s_default.getKey(), ["RDKit_Supermol_TanimotoCombo"])
+        self.assertNotEqual(s_nocolor.getKey(), s_default.getKey())
+        self.assertNotEqual(s_fdef.getKey(), s_default.getKey())
+        self.assertNotEqual(s_nocolor.getKey(), s_fdef.getKey())
+        self.assertNotEqual(s_fdef.getKey(), s_oe.getKey())
+
+    def test_cdpkit_byte_span_indexing_worker_cleanup_and_empty_pool_skip(self):
+        from drugex.training.scorers import parallel as par
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sdf_path = os.path.join(tmpdir, "confs.sdf")
+            m0_a = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+            AllChem.EmbedMolecule(m0_a, randomSeed=1)
+            m0_a.SetProp("_Name", "mol_0+0")
+            m0_b = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+            AllChem.EmbedMolecule(m0_b, randomSeed=2)
+            m0_b.SetProp("_Name", "mol_0+0")
+            m2 = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1"))
+            AllChem.EmbedMolecule(m2, randomSeed=3)
+            m2.SetProp("_Name", "mol_2+0")
+            with Chem.SDWriter(sdf_path) as w:
+                w.write(m0_a)
+                w.write(m0_b)
+                w.write(m2)
+
+            spans = rc._index_conformer_sdf(sdf_path)
+            self.assertEqual(sorted(spans.keys()), [0, 2])
+            self.assertEqual(len(spans[0]), 2)
+            self.assertEqual(len(spans[2]), 1)
+            with open(sdf_path, "rb") as fh:
+                for mol_id, expected_prefix in ((0, b"mol_0+0"), (2, b"mol_2+0")):
+                    for offset, length in spans[mol_id]:
+                        fh.seek(offset)
+                        chunk = fh.read(length)
+                        self.assertTrue(
+                            chunk.startswith(expected_prefix),
+                            f"span {(offset, length)} for mol {mol_id} starts with {chunk[:20]!r}",
+                        )
+                        self.assertTrue(
+                            chunk.rstrip(b"\r\n").endswith(b"$$$$"),
+                            f"span {(offset, length)} for mol {mol_id} ends with {chunk[-20:]!r}",
+                        )
+                        self.assertEqual(chunk.count(b"$$$$"), 1)
+
+        self.assertTrue(
+            not hasattr(rc.CDPKitScoringWorker, "_mols_by_id")
+            or getattr(rc.CDPKitScoringWorker, "_mols_by_id") is None
+        )
+
+        if _CDPKIT:
+            gen = cg.CDPKitConformerGenerator(
+                max_conformers=2, max_isomers=1, show_progress=False
+            )
+            batch = ["CCO", "INVALID", "c1ccccc1"]
+            sc_serial = rc.CDPKitROCSScorer(
+                gen, _REF_SDF, show_progress=False, n_jobs=1
+            )
+            s_serial = sc_serial.getScores(batch)
+            self.assertEqual(s_serial.shape, (3, 1))
+            self.assertGreater(float(s_serial[0, 0]), 0.0)
+            self.assertEqual(float(s_serial[1, 0]), 0.0)
+            self.assertGreater(float(s_serial[2, 0]), 0.0)
+            self.assertIsNone(rc.CDPKitScoringWorker._context)
+            self.assertEqual(rc.CDPKitScoringWorker._ref_shapes, [])
+            self.assertTrue(
+                not hasattr(rc.CDPKitScoringWorker, "_mols_by_id")
+                or getattr(rc.CDPKitScoringWorker, "_mols_by_id") is None
+            )
+
+            sc_par = rc.CDPKitROCSScorer(
+                gen, _REF_SDF, show_progress=False, n_jobs=2
+            )
+            s_par = sc_par.getScores(batch)
+            self.assertEqual(s_par.shape, (3, 1))
+            self.assertGreater(float(s_par[0, 0]), 0.0)
+            self.assertEqual(float(s_par[1, 0]), 0.0)
+            self.assertGreater(float(s_par[2, 0]), 0.0)
+
+        # Empty-conformer short-circuit (runs without needing _CDPKIT)
+        sc = rc.CDPKitROCSScorer.__new__(rc.CDPKitROCSScorer)
+        sc.group_to_indices = [[0]]
+        sc.group_names = ["A"]
+        sc.reference_shapes = []
+        sc.reference_paths = [_REF_SDF]
+        sc.opt_mode = "combo"
+        sc.score_variant = "tanimoto"
+        sc.color_ff = "default"
+        sc.show_progress = False
+        sc.n_jobs = 2
+        sc._is_supermol = True
+
+        class _DummyGen:
+            def genConformers(self, smis, tmpdir):
+                p = os.path.join(tmpdir, "c.sdf")
+                with open(p, "w") as f:
+                    f.write("")
+                return p
+
+        sc.conformer_generator = _DummyGen()
+
+        class _EmptyReader:
+            def __init__(self, path):
+                pass
+
+            def read(self, mol):
+                return False
+
+        fake_cdpl_chem = mock.MagicMock()
+        fake_cdpl_chem.FileSDFMoleculeReader = _EmptyReader
+        fake_cdpl_chem.BasicMolecule = mock.MagicMock
+
+        with mock.patch.object(rc, "CDPLChem", fake_cdpl_chem, create=True):
+            with mock.patch.object(
+                rc,
+                "pool_context",
+                side_effect=AssertionError("Pool must not spawn when 0 conformers exist"),
+            ):
+                with mock.patch.object(
+                    par,
+                    "pool_context",
+                    side_effect=AssertionError("Pool must not spawn when 0 conformers exist"),
+                ):
+                    out_empty = sc.getScores(["CCO"])
+        np.testing.assert_array_equal(out_empty, np.zeros((1, 1)))
+
+    def test_run_pool_map_timeout_vs_error_status(self):
+        from drugex.training.scorers import parallel as par
+
+        with mock.patch.dict(os.environ, {"DRUGEX_SCORE_TIMEOUT": "0.15"}):
+            t0 = time.monotonic()
+            status, res = par.run_pool_map(time.sleep, [2.0], n_jobs=1)
+            elapsed = time.monotonic() - t0
+        self.assertEqual((status, res), ("timeout", None))
+        self.assertLess(
+            elapsed, 3.0, f"run_pool_map did not abort on timeout ({elapsed:.2f}s)"
+        )
+
+        class _BadCtx:
+            def Pool(self, *a, **k):
+                raise RuntimeError("boom")
+
+        self.assertEqual(
+            par.run_pool_map(len, ["a"], n_jobs=1, ctx=_BadCtx()),
+            ("error", None),
+        )
+
+        with mock.patch.dict(os.environ, {"DRUGEX_SCORE_TIMEOUT": "0"}):
+            status_ok, res_ok = par.run_pool_map(len, ["a", "bb"], n_jobs=1)
+        self.assertEqual((status_ok, res_ok), ("ok", [1, 2]))
 
 
 if __name__ == "__main__":
