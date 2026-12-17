@@ -1,7 +1,9 @@
+import logging
+
 import numpy as np
 from drugex.logs import logger
 from drugex.training.scorers.interfaces import Scorer
-from qsprpred.tasks import TargetProperty, TargetTasks
+from qsprpred.tasks import TargetSpec, TargetTasks
 from rdkit import Chem
 
 class QSPRPredScorer(Scorer):
@@ -46,7 +48,7 @@ class QSPRPredScorer(Scorer):
         self.app_domain = app_domain
         assert self.app_domain in [True, False, 'invalid'], "app_domain must be a boolean or 'invalid'"
         if tasks is not None:
-            assert all(task in TargetProperty.getNames(model.targetProperties) for task in tasks), \
+            assert all(task in TargetSpec.getNames(model.targetProperties) for task in tasks), \
             f"Tasks {tasks} not found in model tasks {model.targetProperties}"
         self.classes = classes
         self.invalidsScore = invalids_score
@@ -112,12 +114,20 @@ class QSPRPredScorer(Scorer):
     def _get_predictions(self, mols):
         """Get the predictions or probabilities of the QSPRmodel as a 2D array."""
         include_app = self.app_domain in [True, 'invalid']
-        scores = self.model.predictMols(
-            mols,
-            use_probas=self.use_probas,
-            use_applicability_domain = self.app_domain if include_app else False,
-            **self.kwargs
-        )
+        qlogger = logging.getLogger("qsprpred")
+        prev_level = qlogger.level
+        if prev_level < logging.WARNING:
+            qlogger.setLevel(logging.WARNING)
+        try:
+            scores = self.model.predictMols(
+                mols,
+                use_probas=self.use_probas,
+                use_applicability_domain=self.app_domain if include_app else False,
+                **self.kwargs
+            )
+        finally:
+            if prev_level < logging.WARNING:
+                qlogger.setLevel(prev_level)
         if include_app:
             # separate the predictions and applicability of the molecules
             scores, app = scores
@@ -139,7 +149,7 @@ class QSPRPredScorer(Scorer):
         """Handle the regression or non-probabilistic classification scores."""
         if self.model.isMultiTask and self.tasks is not None:
             # take the column of the predictions where task is in multi_task
-            target_props = TargetProperty.getNames(self.model.targetProperties)
+            target_props = TargetSpec.getNames(self.model.targetProperties)
             column_idx = [target_props.index(task) for task in self.tasks]
             scores = scores[:, column_idx]
         return scores
@@ -156,7 +166,7 @@ class QSPRPredScorer(Scorer):
         
         if self.model.isMultiTask and self.tasks is not None:
             # take the list items where task is in multi_task
-            target_props = TargetProperty.getNames(self.model.targetProperties)
+            target_props = TargetSpec.getNames(self.model.targetProperties)
             if self.tasks is not None:
                 scores = [scores[target_props.index(task)] for task in self.tasks]
                 

@@ -256,10 +256,12 @@ class TestScorer(TestCase):
         self.getScores_test(scorer)
 
     def test_with_app(self):
-        class dummyAD():            
+        class dummyAD():
+            fitted_ = True
+
             # returns half of the molecules as outliers
             def contains(self, mols):
-                return pd.DataFrame(np.array([0 if i % 2 == 0 else 1 for i in range(len(mols))]).reshape(-1, 1))
+                return np.array([0 if i % 2 == 0 else 1 for i in range(len(mols))], dtype=bool)
         
         dummy_ad = dummyAD()
         
@@ -271,7 +273,126 @@ class TestScorer(TestCase):
         scorer = getPredictor(path, app_domain='invalid')
         scorer.model.applicabilityDomain = dummy_ad
         self.getScores_test(scorer)
-        
+
+    def test_qsprpred_info_logging_suppressed(self):
+        try:
+            import qsprpred  # noqa: F401
+        except ImportError:
+            self.skipTest("qsprpred not installed")
+        qlogger = logging.getLogger("qsprpred")
+        prev_level = qlogger.level
+        prev_disabled = qlogger.disabled
+        records = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = _Capture()
+        qlogger.disabled = False
+        qlogger.setLevel(logging.INFO)
+        qlogger.addHandler(handler)
+        try:
+            scorer = getPredictor("A2AR_RF_reg/A2AR_RF_reg_meta.json")
+            scores = scorer.getScores(["CCO", "CC"])
+            self.assertEqual(len(scores), 2)
+            info_records = [r for r in records if r.levelno == logging.INFO]
+            self.assertEqual(
+                info_records,
+                [],
+                f"Expected no qsprpred INFO logs during getScores, got {[r.getMessage() for r in info_records]}",
+            )
+            self.assertEqual(qlogger.level, logging.INFO)
+        finally:
+            qlogger.removeHandler(handler)
+            qlogger.setLevel(prev_level)
+            qlogger.disabled = prev_disabled
+
+    def test_enable_file_logger_disables_qsprpred(self):
+        from drugex.logs.utils import enable_file_logger
+
+        qlogger = logging.getLogger("qsprpred")
+        root_logger = logging.getLogger()
+        prev_disabled = qlogger.disabled
+        prev_root_level = root_logger.level
+        prev_root_handlers = list(root_logger.handlers)
+        qlogger.disabled = False
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                enable_file_logger(
+                    tmpdir, "test.log", debug=False, disable_existing_loggers=False
+                )
+                self.assertTrue(qlogger.disabled)
+                test_logger = logging.getLogger("test.log")
+                for h in list(test_logger.handlers):
+                    h.close()
+                    test_logger.removeHandler(h)
+                for h in list(root_logger.handlers):
+                    if h not in prev_root_handlers:
+                        h.close()
+                        root_logger.removeHandler(h)
+        finally:
+            qlogger.disabled = prev_disabled
+            root_logger.handlers = prev_root_handlers
+            root_logger.setLevel(prev_root_level)
+
+    def test_enable_file_logger_disables_qsprpred_before_import(self):
+        from drugex.logs.utils import enable_file_logger
+
+        logger_dict = logging.Logger.manager.loggerDict
+        had_qsprpred = "qsprpred" in logger_dict
+        prev_qsprpred = logger_dict.get("qsprpred")
+        prev_q_disabled = None
+        prev_q_level = None
+        prev_q_handlers = None
+        if isinstance(prev_qsprpred, logging.Logger):
+            prev_q_disabled = prev_qsprpred.disabled
+            prev_q_level = prev_qsprpred.level
+            prev_q_handlers = list(prev_qsprpred.handlers)
+
+        root_logger = logging.getLogger()
+        prev_root_level = root_logger.level
+        prev_root_handlers = list(root_logger.handlers)
+        settings = None
+
+        logger_dict.pop("qsprpred", None)
+        self.assertNotIn("qsprpred", logger_dict)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    settings = enable_file_logger(
+                        tmpdir,
+                        "preimport.log",
+                        debug=False,
+                        disable_existing_loggers=False,
+                    )
+                    self.assertTrue(logging.getLogger("qsprpred").disabled)
+                finally:
+                    if settings is not None and settings.log is not None:
+                        for h in list(settings.log.handlers):
+                            h.close()
+                            settings.log.removeHandler(h)
+                    for h in list(root_logger.handlers):
+                        if h not in prev_root_handlers:
+                            h.close()
+                            root_logger.removeHandler(h)
+        finally:
+            root_logger.handlers = prev_root_handlers
+            root_logger.setLevel(prev_root_level)
+            if had_qsprpred and prev_qsprpred is not None:
+                logger_dict["qsprpred"] = prev_qsprpred
+                if (
+                    isinstance(prev_qsprpred, logging.Logger)
+                    and prev_q_disabled is not None
+                    and prev_q_level is not None
+                    and prev_q_handlers is not None
+                ):
+                    prev_qsprpred.disabled = prev_q_disabled
+                    prev_qsprpred.setLevel(prev_q_level)
+                    prev_qsprpred.handlers = prev_q_handlers
+            else:
+                logger_dict.pop("qsprpred", None)
+
 
 class TrainingTestCase(TestCase):
 
@@ -416,7 +537,7 @@ class TrainingTestCase(TestCase):
         """
         return tempfile.NamedTemporaryFile().name
 
-    def fitTestModel(self, model, train_loader, test_loader):
+    def fitTestModel(self, model, train_loader, test_loader, loss_tolerance=None):
         """
         Fit a model and return the best model.
 
@@ -436,7 +557,7 @@ class TrainingTestCase(TestCase):
         """
 
         monitor = TestModelMonitor()
-        model.fit(train_loader, test_loader, epochs=self.N_EPOCHS, monitor=monitor)
+        model.fit(train_loader, test_loader, epochs=self.N_EPOCHS, monitor=monitor, loss_tolerance=loss_tolerance)
         pr_model = monitor.getModel()
         
         self.assertTrue(type(pr_model) == collections.OrderedDict)
@@ -486,6 +607,7 @@ class TrainingTestCase(TestCase):
         finetuned = SequenceRNN(vocabulary, is_lstm=True)
         finetuned.loadStates(pretrained.getModel())
         finetuned, monitor = self.fitTestModel(finetuned, ft_loader_train, ft_loader_test)
+        finetuned, monitor = self.fitTestModel(finetuned, ft_loader_train, ft_loader_test, loss_tolerance=0.01)
 
         # RL
         environment = self.getTestEnvironment()
@@ -546,6 +668,7 @@ class TrainingTestCase(TestCase):
         finetuned = GraphTransformer(vocabulary)
         finetuned.loadStates(pretrained.getModel())
         finetuned, monitor = self.fitTestModel(finetuned, ft_loader_train, ft_loader_test)
+        finetuned, monitor = self.fitTestModel(finetuned, ft_loader_train, ft_loader_test, loss_tolerance=0.01)
 
         # reinforcement learning
         environment = self.getTestEnvironment()
@@ -628,6 +751,7 @@ class TrainingTestCase(TestCase):
         finetuned = SequenceTransformer(vocab_gpt)
         finetuned.loadStates(pretrained.getModel())
         finetuned, monitor = self.fitTestModel(finetuned, ft_loader_train, ft_loader_test)
+        finetuned, monitor = self.fitTestModel(finetuned, ft_loader_train, ft_loader_test, loss_tolerance=0.01)
 
         # RL
         environment = self.getTestEnvironment()

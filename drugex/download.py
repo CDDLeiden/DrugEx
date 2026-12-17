@@ -65,10 +65,10 @@ def DownloadTutorial(args):
         acc_keys = acc_keys  # Adenosine receptor A2A (https://www.uniprot.org/uniprotkb/P29274/entry)
         dataset_name = name  # name of the file to be generated
         quality = "high"  # choose minimum quality from {"high", "medium", "low"}
-        papyrus_version = '05.6'  # Papyrus database version
+        papyrus_version = '2024.09'  # Papyrus database version
 
         papyrus = Papyrus(
-            data_dir=os.path.join(args.out_dir, 'data', '.Papyrus'),
+            data_dir=os.path.join(args.out_dir, 'data'),
             stereo=False,
             version=papyrus_version,
             descriptors=None,

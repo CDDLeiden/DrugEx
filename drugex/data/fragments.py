@@ -118,7 +118,7 @@ class GraphFragmentEncoder(FragmentPairEncoder):
             code = output[0].reshape(-1).tolist()
             return code
         except Exception as exp:
-            logger.warn(f'The following exception occured while encoding fragment {frag} for molecule {mol}: {exp}')
+            logger.warning(f'The following exception occured while encoding fragment {frag} for molecule {mol}: {exp}')
             return None
 
     def getVoc(self):
