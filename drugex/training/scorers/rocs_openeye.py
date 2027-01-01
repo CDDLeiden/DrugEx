@@ -176,11 +176,13 @@ class OpenEyeROCSScorer(Scorer):
             ("color", "tversky_fit"): "FitColorTversky",
             ("combo", "tversky_fit"): "FitTverskyCombo",
         }
-        # Column to read from the ROCS report (tanimoto keeps the legacy score_type column).
-        self._score_column = (
-            self.score_type if score_variant == "tanimoto"
-            else _tversky_cols[(_mode, score_variant)]
-        )
+        # Column to read from the ROCS report. When shape_only=True (directly or via
+        # optimization_mode="shape"), ROCS emits only shape columns (no TanimotoCombo),
+        # so tanimoto mode must read ShapeTanimoto rather than self.score_type.
+        if score_variant == "tanimoto":
+            self._score_column = "ShapeTanimoto" if shape_only else self.score_type
+        else:
+            self._score_column = _tversky_cols[(_mode, score_variant)]
 
         self.optimize = optimize
         self.color_optimize = color_optimize

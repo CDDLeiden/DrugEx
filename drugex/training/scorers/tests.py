@@ -1504,6 +1504,7 @@ class OpenEyeTversky(unittest.TestCase):
                                  score_variant=variant, binary_path=_ROCS_BIN, show_progress=False)
 
     def test_column_selection_matches_verified_report_names(self):
+        self.assertEqual(self._scorer("shape", "tanimoto")._score_column, "ShapeTanimoto")
         self.assertEqual(self._scorer("combo", "tanimoto")._score_column, "TanimotoCombo")
         self.assertEqual(self._scorer("color", "tanimoto")._score_column, "ColorTanimoto")
         self.assertEqual(self._scorer("color", "tversky_ref")._score_column, "RefColorTversky")
@@ -2489,6 +2490,103 @@ class ShapeMatchingAuditRegressions(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DRUGEX_SCORE_TIMEOUT": "0"}):
             status_ok, res_ok = par.run_pool_map(len, ["a", "bb"], n_jobs=1)
         self.assertEqual((status_ok, res_ok), ("ok", [1, 2]))
+
+    def test_fdef_color_lines_invariant_to_explicit_hydrogens(self):
+        from drugex.training.scorers.rocs_rdkit import _color_lines_from_fdef
+
+        for smi in ("c1ccccc1", "CC(C)Cc1ccc(cc1)C(C)C(=O)O"):
+            m_no_h = Chem.MolFromSmiles(smi)
+            m_with_h = Chem.AddHs(m_no_h)
+            self.assertEqual(_color_lines_from_fdef(m_no_h), _color_lines_from_fdef(m_with_h))
+
+    @unittest.skipUnless(_CDPKIT, "CDPKit not available")
+    def test_cdpkit_sdf_3d_multiconf_and_oe_pharm_multi_feature_parity(self):
+        import tempfile
+
+        import CDPL.Chem as CDPLChem
+        import CDPL.Pharm as CDPLPharm
+
+        from drugex.training.scorers.conformer_generators import CDPKitConformerGenerator
+        from drugex.training.scorers.oe_color_smarts import build_cdpkit_oe_pharm_generator
+        from drugex.training.scorers.rocs_cdpkit import (
+            _align_and_score_helper,
+            _generate_shape_helper,
+        )
+        from drugex.training.scorers.rocs_rdkit import _color_lines_from_oe
+
+        # 1. CDPKit SDF writer must emit multi-conformer 3D coordinates (not 1 zero-coord record).
+        with tempfile.TemporaryDirectory() as td:
+            cg = CDPKitConformerGenerator(
+                max_conformers=5, max_isomers=1, protonate=False, canonicalize_tautomer=False
+            )
+            sdf = cg.genConformers(["CC(C)Cc1ccc(cc1)C(C)C(=O)O"], td)
+            with open(sdf, "r", encoding="utf-8") as fh:
+                txt = fh.read()
+            self.assertGreaterEqual(txt.count("$$$$"), 2)
+            rd_mols = [m for m in Chem.SDMolSupplier(sdf, removeHs=False) if m is not None]
+            self.assertGreaterEqual(len(rd_mols), 2)
+            for m in rd_mols:
+                self.assertTrue(m.GetConformer().Is3D())
+                coords = m.GetConformer().GetPositions()
+                self.assertGreater(float(np.abs(coords).max()), 1.0)
+
+        # 2. CDPKit OE pharmacophore generator must preserve multiple features per type (FEATURE_ATOM_FLAG | POS_REF_ATOM_FLAG).
+        egcg = "O=C(O[C@@H]1Cc2c(O)cc(O)cc2O[C@@H]1c1cc(O)c(O)c(O)c1)c1cc(O)c(O)c(O)c1"
+        m_cdpl = CDPLChem.parseSMILES(egcg)
+        CDPLPharm.prepareForPharmacophoreGeneration(m_cdpl)
+        ph = CDPLPharm.BasicPharmacophore()
+        build_cdpkit_oe_pharm_generator().generate(m_cdpl, ph)
+        rd_feats = _color_lines_from_oe(Chem.MolFromSmiles(egcg))
+        self.assertEqual(len(ph), len(rd_feats))
+
+        # 3. CDPKit Tversky scores must stay clamped in [0, 1] per channel ([0, 2] for combo).
+        with tempfile.TemporaryDirectory() as td:
+            cg = CDPKitConformerGenerator(
+                max_conformers=1, max_isomers=1, protonate=False, canonicalize_tautomer=False
+            )
+            sdf_benz = cg.genConformers(["c1ccccc1"], td)
+            reader = CDPLChem.FileSDFMoleculeReader(sdf_benz)
+            m_benz = CDPLChem.BasicMolecule()
+            self.assertTrue(reader.read(m_benz))
+            sdf_naph = cg.genConformers(["c1ccc2ccccc2c1"], td)
+            reader2 = CDPLChem.FileSDFMoleculeReader(sdf_naph)
+            m_naph = CDPLChem.BasicMolecule()
+            self.assertTrue(reader2.read(m_naph))
+            s_benz = _generate_shape_helper(m_benz)[0]
+            s_naph = _generate_shape_helper(m_naph)[0]
+            tv_ref = _align_and_score_helper(s_naph, s_benz, opt_mode="shape", score_variant="tversky_ref")
+            self.assertLessEqual(tv_ref, 1.0)
+            self.assertGreater(tv_ref, 0.0)
+
+    def test_openeye_shape_only_tanimoto_uses_shape_tanimoto_column(self):
+        from drugex.training.scorers import rocs_openeye as oe_mod
+
+        class _DummyCG:
+            pass
+
+        with (
+            mock.patch.object(oe_mod, "OE_AVAILABLE", True),
+            mock.patch.object(oe_mod.OpenEyeROCSScorer, "_validate_query_files", return_value=None),
+            mock.patch.object(oe_mod.shutil, "which", return_value="/bin/true"),
+        ):
+            s_opt = oe_mod.OpenEyeROCSScorer(
+                _DummyCG(),
+                references={"ref": "dummy.sdf"},
+                optimization_mode="shape",
+                score_variant="tanimoto",
+                binary_path="/bin/true",
+                show_progress=False,
+            )
+            s_flag = oe_mod.OpenEyeROCSScorer(
+                _DummyCG(),
+                references={"ref": "dummy.sdf"},
+                shape_only=True,
+                score_variant="tanimoto",
+                binary_path="/bin/true",
+                show_progress=False,
+            )
+            self.assertEqual(s_opt._score_column, "ShapeTanimoto")
+            self.assertEqual(s_flag._score_column, "ShapeTanimoto")
 
 
 if __name__ == "__main__":

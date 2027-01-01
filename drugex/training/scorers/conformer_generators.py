@@ -948,9 +948,12 @@ class CDPKitConformerGenerator(ConformerGenerator):
                 len(smiles_list),
             )
 
-        # Create SDF writer (following CDPKit example)
+        # Create SDF writer (explicit 3D multi-conformer output; CDPKit 1.3+ defaults
+        # COORDINATES_DIMENSION to 1, which ignores COORDINATES_3D_ARRAY and writes all-zero coords).
         try:
             writer = CDPLChem.FileSDFMolecularGraphWriter(tmp_outfile)
+            CDPLChem.setMultiConfExportParameter(writer, True)
+            CDPLChem.setCoordinatesDimensionParameter(writer, 3)
         except Exception as e:
             if self.show_progress:
                 logger.error("Error creating CDPKit SDF writer: %s", e)

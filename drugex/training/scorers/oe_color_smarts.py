@@ -257,12 +257,11 @@ def _cdpkit_type_map() -> Dict[str, Tuple[int, int]]:
 # color names emitted into PUBCHEM_PHARMACOPHORE_FEATURES, so the two backends agree on types.
 OE_TO_CDPKIT_TYPE: Dict[str, Tuple[int, int]] = _cdpkit_type_map()
 
-# CDPKit atom label that marks a pattern atom as a feature POSITION reference. When every
-# matched atom carries it, the CDPKit feature is placed at the centroid of the match (the OE
-# convention of centering a color feature on the matched group). Required: a
-# PatternBasedFeatureGenerator emits a feature with NO 3D coordinates unless at least one
-# matched atom is a position reference, which then crashes the downstream Gaussian color shape.
-_CDPKIT_POS_REF_FLAG = 2  # == CDPL.Pharm.PatternBasedFeatureGenerator.PatternAtomLabelFlag.POS_REF_ATOM_FLAG
+# CDPKit atom label flags for PatternBasedFeatureGenerator:
+#   FEATURE_ATOM_FLAG (1) assigns matched atoms to the feature substructure (required so
+#   CDPKit does not deduplicate distinct matches of the same type onto an empty atom set);
+#   POS_REF_ATOM_FLAG (2) marks matched atoms as position references (centroid placement).
+_CDPKIT_FEATURE_AND_POS_FLAG = 1 | 2  # FEATURE_ATOM_FLAG | POS_REF_ATOM_FLAG
 
 
 def build_cdpkit_oe_pharm_generator():
@@ -271,9 +270,10 @@ def build_cdpkit_oe_pharm_generator():
 
     All of CDPKit's own default feature perceptions are disabled, then for each OE color type a
     ``PatternBasedFeatureGenerator`` is installed whose include-patterns are the type's OE
-    SMARTS (every matched atom flagged as a position reference so the feature is centered on the
-    match). Pass the result to ``GaussianShapeGenerator.setPharmacophoreGenerator`` to colour the
-    Gaussian shape with OE typing.
+    SMARTS (every matched atom flagged as both a feature atom and a position reference so
+    multiple distinct matches of the same type are preserved and centered on each match). Pass
+    the result to ``GaussianShapeGenerator.setPharmacophoreGenerator`` to colour the Gaussian
+    shape with OE typing.
 
     Raises:
         ImportError: if CDPKit is not installed.
@@ -301,8 +301,8 @@ def build_cdpkit_oe_pharm_generator():
         feat_gen = Pharm.PatternBasedFeatureGenerator()
         for smt in smarts_list:
             patt = CDPLChem.parseSMARTS(smt)
-            for atom in patt.atoms:  # flag all matched atoms as position references
-                CDPLChem.setAtomMappingID(atom, _CDPKIT_POS_REF_FLAG)
+            for atom in patt.atoms:  # mark matched atoms as feature atoms + position references
+                CDPLChem.setAtomMappingID(atom, _CDPKIT_FEATURE_AND_POS_FLAG)
             feat_gen.addIncludePattern(patt, ftype, 1.0, geom, 1.0)
         gen.setFeatureGenerator(ftype, feat_gen)
         gen.enableFeature(ftype, True)

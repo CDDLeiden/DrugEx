@@ -64,13 +64,26 @@ _FAMILY_TO_COLOR = {
 
 
 def _color_lines_from_fdef(mol: Chem.Mol) -> List[str]:
-    """PUBCHEM_PHARMACOPHORE_FEATURES body lines from RDKit BaseFeatures.fdef typing."""
+    """PUBCHEM_PHARMACOPHORE_FEATURES body lines from RDKit BaseFeatures.fdef typing.
+
+    RDKit's ``BaseFeatures.fdef`` defines ``Hydrophobe`` with explicit bond-degree SMARTS
+    (``[D3,D4]``), assuming an H-suppressed molecular graph. Perceive features on an
+    H-stripped copy and map the original 1-based heavy-atom indices back onto ``mol`` so
+    H-retained 3D conformers do not receive spurious hydrophobes on ``cH``/``CH2``/``CH3``.
+    """
+    tagged = Chem.Mol(mol)
+    for atom in tagged.GetAtoms():
+        atom.SetIntProp("_orig_idx", atom.GetIdx())
+    heavy = Chem.RemoveHs(tagged)
     lines: List[str] = []
-    for feat in _COLOR_FACTORY.GetFeaturesForMol(mol):
+    for feat in _COLOR_FACTORY.GetFeaturesForMol(heavy):
         color = _FAMILY_TO_COLOR.get(feat.GetFamily())
         if color is None:
             continue
-        ids = [str(i + 1) for i in feat.GetAtomIds()]  # SDF atom indices are 1-based
+        ids = [
+            str(heavy.GetAtomWithIdx(i).GetIntProp("_orig_idx") + 1)
+            for i in feat.GetAtomIds()
+        ]  # SDF atom indices are 1-based
         lines.append(f"{len(ids)} " + " ".join(ids) + f" {color}")
     return lines
 
@@ -251,6 +264,27 @@ def _flip_conformer(mol: Chem.Mol, conf_id: int, signs: Tuple[int, int, int]) ->
     return out
 
 
+def _shape_input_options(use_colors: bool):
+    """Build ``ShapeInputOptions`` with ``normalize=False`` when supported (RDKit >= 2025.09).
+
+    RDKit >= 2025.09 defaults ``ShapeInputOptions.normalize`` to ``True``, which re-centers
+    and re-canonicalizes conformers inside ``PrepareConformer`` / ``AlignMol``, undoing the
+    explicit 4-flip inertial-axis starts applied by ``_prepare_query_mol``.
+    """
+    opts = rdShapeAlign.ShapeInputOptions()
+    opts.useColors = use_colors
+    if hasattr(opts, "normalize"):
+        opts.normalize = False
+    return opts
+
+
+def _has_align_shapes_no_norm() -> bool:
+    """True when RDKit exposes both ``AlignShapes`` and ``ShapeInputOptions.normalize``."""
+    return hasattr(rdShapeAlign, "AlignShapes") and hasattr(
+        rdShapeAlign.ShapeInputOptions(), "normalize"
+    )
+
+
 def _prepare_ref_mol(
     ref_mol: Chem.Mol, use_colors: bool, inject_color: bool, color_ff: str
 ) -> List[Tuple[object, float, float]]:
@@ -261,8 +295,7 @@ def _prepare_ref_mol(
     _normalize_color_props(ref_work, use_colors, inject_color, color_ff)
     for rc in ref_work.GetConformers():
         _canonicalize_conformer_inplace(ref_work, rc.GetId())
-    opts = rdShapeAlign.ShapeInputOptions()
-    opts.useColors = use_colors
+    opts = _shape_input_options(use_colors)
     return [
         (si, si.sov, si.sof)
         for rc in ref_work.GetConformers()
@@ -282,10 +315,7 @@ def _prepare_query_mol(
         return []
     query_work = Chem.Mol(query_mol)
     _normalize_color_props(query_work, use_colors, inject_color, color_ff)
-    opts = None
-    if use_tversky:
-        opts = rdShapeAlign.ShapeInputOptions()
-        opts.useColors = use_colors
+    opts = _shape_input_options(use_colors) if use_tversky else None
     prepared: List[Tuple[int, List[Chem.Mol], float, float]] = []
     for qc in query_work.GetConformers():
         qc_id = qc.GetId()
@@ -366,20 +396,32 @@ def _score_single_reference(
     if use_tversky:
         alpha, beta = _TVERSKY_AB[score_variant]
 
+    use_align_shapes = _has_align_shapes_no_norm()
+    probe_opts = _shape_input_options(use_colors) if use_align_shapes else None
     best_score = 0.0
     for qc_id, flipped_mols, sov_q, sof_q in _prepared_query:
         for ref_si, sov_r, sof_r in _prepared_ref:
             for flipped_mol in flipped_mols:
                 try:
-                    # Copy flipped_mol because AlignMol mutates probe coordinates in place
-                    # across multiple references; ref_si is immutable and re-entrant.
-                    result = rdShapeAlign.AlignMol(
-                        ref_si,
-                        Chem.Mol(flipped_mol),
-                        probeConfId=qc_id,
-                        useColors=use_colors,
-                        opt_param=opt_param,
-                    )
+                    if use_align_shapes:
+                        # Fresh ShapeInput per call because AlignShapes mutates probe_si in place;
+                        # normalize=False preserves our explicit 4-flip inertial-axis starts.
+                        probe_si = rdShapeAlign.PrepareConformer(
+                            flipped_mol, qc_id, probe_opts
+                        )
+                        result = rdShapeAlign.AlignShapes(
+                            ref_si, probe_si, opt_param=opt_param
+                        )
+                    else:
+                        # Copy flipped_mol because AlignMol mutates probe coordinates in place
+                        # across multiple references; ref_si is immutable and re-entrant.
+                        result = rdShapeAlign.AlignMol(
+                            ref_si,
+                            Chem.Mol(flipped_mol),
+                            probeConfId=qc_id,
+                            useColors=use_colors,
+                            opt_param=opt_param,
+                        )
                 except (RuntimeError, ValueError):
                     continue
 

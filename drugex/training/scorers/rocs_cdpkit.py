@@ -355,6 +355,13 @@ def _select_cdpkit_score(alignment_result, opt_mode, score_variant):
     here are a defensive backstop for direct callers (tests).
     """
     variant = _CDPKIT_SCORE_FUNCS.get(score_variant, _CDPKIT_SCORE_FUNCS["tanimoto"])
+    if score_variant in ("tversky_ref", "tversky_fit"):
+        if opt_mode == "combo" or opt_mode not in variant:
+            return (
+                max(0.0, min(1.0, variant["shape"](alignment_result)))
+                + max(0.0, min(1.0, variant["color"](alignment_result)))
+            )
+        return max(0.0, min(1.0, variant[opt_mode](alignment_result)))
     return variant.get(opt_mode, variant["combo"])(alignment_result)
 
 
